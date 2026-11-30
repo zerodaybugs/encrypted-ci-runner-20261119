@@ -56,8 +56,8 @@ jobs:
             else { throw "Unexpected YAML line after channel marker: $line" }
           }
           $script = $scriptLines -join "`n"
-          $old = "            if (`$runSucceeded) { 'PASS' } else { 'FAIL' } | Set-Content -LiteralPath (Join-Path `$publish 'result-status.txt') -Encoding ascii -NoNewline"
-          $new = "            `$publicResultStatus = if (`$runSucceeded) { 'PASS' } else { 'FAIL' }`n            `$publicResultStatus | Set-Content -LiteralPath (Join-Path `$publish 'result-status.txt') -Encoding ascii -NoNewline"
+          $old = "  if (`$runSucceeded) { 'PASS' } else { 'FAIL' } | Set-Content -LiteralPath (Join-Path `$publish 'result-status.txt') -Encoding ascii -NoNewline"
+          $new = "  `$publicResultStatus = if (`$runSucceeded) { 'PASS' } else { 'FAIL' }`n  `$publicResultStatus | Set-Content -LiteralPath (Join-Path `$publish 'result-status.txt') -Encoding ascii -NoNewline"
           if (-not $script.Contains($old)) { throw 'Expected parser-fix target not found.' }
           $script = $script.Replace($old, $new)
           $runner = Join-Path $env:RUNNER_TEMP 'ephemeral-channel-fixed.ps1'

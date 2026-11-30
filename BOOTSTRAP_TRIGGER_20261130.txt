@@ -1,3 +1,4 @@
-Trigger the secret-bound X25519 public-key bootstrap for the macOS IP-certificate cleanroom.
-No vulnerability details or credentials are stored in this file.
+Trigger the secret-bound X25519 public-key bootstrap for an encrypted Windows clean-room validation.
+No vulnerability details, proof material, or credentials are stored in this file.
 UTC date: 2026-11-30
+Trigger revision: 2

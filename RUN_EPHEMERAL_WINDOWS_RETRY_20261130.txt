@@ -1,4 +1,4 @@
-Retry the ephemeral encrypted Windows validation channel with the portable ASCII-passphrase envelope and corrected broker launcher.
+Retry the ephemeral encrypted Windows validation channel with instrumented exact-SDK pipe receipts and protected-target controls.
 No vulnerability details, proof material, or credentials are stored in this file.
-Trigger revision: 6
+Trigger revision: 7
 UTC date: 2026-11-30

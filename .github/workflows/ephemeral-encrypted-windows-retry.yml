@@ -1,0 +1,69 @@
+name: Ephemeral encrypted Windows validation retry
+
+on:
+  push:
+    branches:
+      - ephemeral/windows-junction-20261130
+    paths:
+      - RUN_EPHEMERAL_WINDOWS_RETRY_20261130.txt
+      - .github/workflows/ephemeral-encrypted-windows-retry.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ephemeral-encrypted-windows-20261130
+  cancel-in-progress: false
+
+env:
+  CHANNEL_BRANCH: ephemeral/windows-junction-20261130
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ephemeral/windows-junction-20261130
+          fetch-depth: 0
+          persist-credentials: true
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.404
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.100
+
+      - name: Extract, patch, and execute encrypted channel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+          $source = Join-Path $env:GITHUB_WORKSPACE '.github\workflows\ephemeral-encrypted-windows.yml'
+          $lines = Get-Content -LiteralPath $source
+          $marker = [Array]::IndexOf($lines, '        run: |')
+          if ($marker -lt 0) { throw 'Inline channel script marker not found.' }
+          $scriptLines = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $lines[($marker + 1)..($lines.Length - 1)]) {
+            if ($line.StartsWith('          ')) { $scriptLines.Add($line.Substring(10)) }
+            elseif ([string]::IsNullOrWhiteSpace($line)) { $scriptLines.Add('') }
+            else { throw "Unexpected YAML line after channel marker: $line" }
+          }
+          $script = $scriptLines -join "`n"
+          $old = "            if (`$runSucceeded) { 'PASS' } else { 'FAIL' } | Set-Content -LiteralPath (Join-Path `$publish 'result-status.txt') -Encoding ascii -NoNewline"
+          $new = "            `$publicResultStatus = if (`$runSucceeded) { 'PASS' } else { 'FAIL' }`n            `$publicResultStatus | Set-Content -LiteralPath (Join-Path `$publish 'result-status.txt') -Encoding ascii -NoNewline"
+          if (-not $script.Contains($old)) { throw 'Expected parser-fix target not found.' }
+          $script = $script.Replace($old, $new)
+          $runner = Join-Path $env:RUNNER_TEMP 'ephemeral-channel-fixed.ps1'
+          [IO.File]::WriteAllText($runner, $script, [Text.UTF8Encoding]::new($false))
+          $tokens = $null
+          $errors = $null
+          [Management.Automation.Language.Parser]::ParseFile($runner, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -ne 0) { throw ($errors | ForEach-Object Message | Out-String) }
+          & $runner

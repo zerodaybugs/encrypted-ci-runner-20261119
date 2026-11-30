@@ -1,4 +1,4 @@
-Assemble the corrected ciphertext-only payload envelope for the next one-time Windows channel.
+Assemble the portable ASCII-passphrase ciphertext-only payload envelope for the next one-time Windows channel.
 Expected base64 characters: 13696
-Expected ciphertext SHA-256: cf6042fdeebbad5dfef6d7ba666fc967775788ab2bfe3fde62608352207d76dc
-Revision: 2
+Expected ciphertext SHA-256: c26fc65eca1fdb1ec98bf3344756d74d3d72311468716a634c47946f4708647f
+Revision: 3

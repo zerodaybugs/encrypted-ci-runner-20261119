@@ -1,0 +1,235 @@
+name: Ephemeral encrypted Windows validation
+
+on:
+  push:
+    branches:
+      - ephemeral/windows-junction-20261130
+    paths:
+      - RUN_EPHEMERAL_WINDOWS_20261130.txt
+      - .github/workflows/ephemeral-encrypted-windows.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ephemeral-encrypted-windows-20261130
+  cancel-in-progress: false
+
+env:
+  CHANNEL_BRANCH: ephemeral/windows-junction-20261130
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout isolated channel branch
+        uses: actions/checkout@v4
+        with:
+          ref: ephemeral/windows-junction-20261130
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Install exact .NET 10 SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.404
+
+      - name: Install exact .NET 11 SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.100
+
+      - name: Run encrypted clean-room channel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          Set-StrictMode -Version Latest
+
+          $workspace = $env:GITHUB_WORKSPACE
+          $channel = Join-Path $env:RUNNER_TEMP 'zdb-ephemeral-channel'
+          $payloadDir = Join-Path $channel 'payload'
+          $evidenceDir = Join-Path $channel 'evidence'
+          New-Item -ItemType Directory -Force -Path $channel,$payloadDir,$evidenceDir | Out-Null
+
+          $sessionPrivate = Join-Path $channel 'session-private.pem'
+          $sessionPublic = Join-Path $channel 'session-public.pem'
+          $sessionMetadata = Join-Path $workspace 'session-metadata.json'
+          $runnerLog = Join-Path $evidenceDir 'runner.log'
+          $runSucceeded = $false
+          $failureText = $null
+
+          function Invoke-Checked([string] $File, [string[]] $Arguments) {
+            & $File @Arguments
+            if ($LASTEXITCODE -ne 0) {
+              throw "Command failed ($LASTEXITCODE): $File $($Arguments -join ' ')"
+            }
+          }
+
+          function Write-Base64([string] $InputPath, [string] $OutputPath) {
+            [IO.File]::WriteAllText($OutputPath, [Convert]::ToBase64String([IO.File]::ReadAllBytes($InputPath)), [Text.Encoding]::ASCII)
+          }
+
+          function Read-RemoteText([string] $Path, [string] $OutputPath) {
+            $spec = "origin/${env:CHANNEL_BRANCH}:$Path"
+            & git cat-file -e $spec 2>$null
+            if ($LASTEXITCODE -ne 0) { return $false }
+            $text = (& git show $spec | Out-String).Trim()
+            [IO.File]::WriteAllText($OutputPath, $text, [Text.Encoding]::ASCII)
+            return $true
+          }
+
+          try {
+            Invoke-Checked 'openssl' @('genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:4096','-out',$sessionPrivate)
+            Invoke-Checked 'openssl' @('pkey','-in',$sessionPrivate,'-pubout','-out',$sessionPublic)
+            Copy-Item -LiteralPath $sessionPublic -Destination (Join-Path $workspace 'session-public.pem') -Force
+
+            [ordered]@{
+              schema = 'ephemeral-encrypted-channel.v1'
+              run_id = $env:GITHUB_RUN_ID
+              run_attempt = $env:GITHUB_RUN_ATTEMPT
+              public_key_sha256 = (Get-FileHash -LiteralPath $sessionPublic -Algorithm SHA256).Hash.ToLowerInvariant()
+              created_utc = [DateTimeOffset]::UtcNow.ToString('O')
+            } | ConvertTo-Json | Set-Content -LiteralPath $sessionMetadata -Encoding utf8
+
+            git config user.name 'Ephemeral encrypted Windows runner'
+            git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+            git add session-public.pem session-metadata.json
+            git commit -m 'ci: publish one-time Windows envelope key'
+            git push origin "HEAD:$env:CHANNEL_BRANCH"
+
+            $payloadEncB64 = Join-Path $channel 'payload.enc.b64'
+            $payloadKeyB64 = Join-Path $channel 'payload.key.enc.b64'
+            $payloadCipherHash = Join-Path $channel 'payload.cipher.sha256'
+            $payloadPlainHash = Join-Path $channel 'payload.plain.sha256'
+            $deadline = (Get-Date).AddMinutes(25)
+            $ready = $false
+            while ((Get-Date) -lt $deadline) {
+              git fetch --quiet origin $env:CHANNEL_BRANCH
+              $a = Read-RemoteText 'payload.enc.b64' $payloadEncB64
+              $b = Read-RemoteText 'payload.key.enc.b64' $payloadKeyB64
+              $c = Read-RemoteText 'payload.cipher.sha256' $payloadCipherHash
+              $d = Read-RemoteText 'payload.plain.sha256' $payloadPlainHash
+              if ($a -and $b -and $c -and $d) { $ready = $true; break }
+              Start-Sleep -Seconds 10
+            }
+            if (-not $ready) { throw 'Encrypted payload envelope did not arrive before the channel deadline.' }
+
+            $payloadEnc = Join-Path $channel 'payload.enc'
+            $payloadKeyEnc = Join-Path $channel 'payload.key.enc'
+            $payloadKey = Join-Path $channel 'payload.key'
+            $payloadZip = Join-Path $channel 'payload.zip'
+            [IO.File]::WriteAllBytes($payloadEnc, [Convert]::FromBase64String((Get-Content -LiteralPath $payloadEncB64 -Raw).Trim()))
+            [IO.File]::WriteAllBytes($payloadKeyEnc, [Convert]::FromBase64String((Get-Content -LiteralPath $payloadKeyB64 -Raw).Trim()))
+
+            $expectedCipher = (Get-Content -LiteralPath $payloadCipherHash -Raw).Trim().ToLowerInvariant()
+            $actualCipher = (Get-FileHash -LiteralPath $payloadEnc -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($expectedCipher -ne $actualCipher) { throw 'Encrypted payload SHA-256 mismatch.' }
+
+            Invoke-Checked 'openssl' @('pkeyutl','-decrypt','-inkey',$sessionPrivate,'-in',$payloadKeyEnc,'-out',$payloadKey,'-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256')
+            Invoke-Checked 'openssl' @('enc','-d','-aes-256-cbc','-pbkdf2','-iter','300000','-md','sha256','-in',$payloadEnc,'-out',$payloadZip,'-pass',"file:$payloadKey")
+
+            $expectedPlain = (Get-Content -LiteralPath $payloadPlainHash -Raw).Trim().ToLowerInvariant()
+            $actualPlain = (Get-FileHash -LiteralPath $payloadZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($expectedPlain -ne $actualPlain) { throw 'Decrypted payload SHA-256 mismatch.' }
+
+            Expand-Archive -LiteralPath $payloadZip -DestinationPath $payloadDir -Force
+            $manifest = Join-Path $payloadDir 'PAYLOAD_SHA256SUMS.txt'
+            foreach ($line in Get-Content -LiteralPath $manifest) {
+              if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Malformed payload manifest row: $line" }
+              $expected = $Matches[1]
+              $relative = $Matches[2]
+              $candidate = Join-Path $payloadDir ($relative -replace '/', [IO.Path]::DirectorySeparatorChar)
+              $actual = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($expected -ne $actual) { throw "Payload member hash mismatch: $relative" }
+            }
+
+            $dotnet = (Get-Command dotnet.exe).Source
+            $env:ZDB_DOTNET_ROOT = Split-Path -Parent $dotnet
+            @{
+              run_id = $env:GITHUB_RUN_ID
+              run_attempt = $env:GITHUB_RUN_ATTEMPT
+              runner_name = $env:RUNNER_NAME
+              runner_os = $env:RUNNER_OS
+              image_os = $env:ImageOS
+              dotnet_root = $env:ZDB_DOTNET_ROOT
+              dotnet_sdks = @(& dotnet --list-sdks)
+              dotnet_runtimes = @(& dotnet --list-runtimes)
+              captured_utc = [DateTimeOffset]::UtcNow.ToString('O')
+            } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $evidenceDir 'runner-context.json') -Encoding utf8
+
+            try {
+              & (Join-Path $payloadDir 'run.ps1') -Versions @('10.0.404','11.0.100') -AttackRepeats 5 *> $runnerLog
+              if ($LASTEXITCODE -ne 0) { throw "run.ps1 exited with code $LASTEXITCODE" }
+              $runSucceeded = $true
+            }
+            catch {
+              $failureText = $_ | Out-String
+              $failureText | Set-Content -LiteralPath (Join-Path $evidenceDir 'runner-failure.txt') -Encoding utf8
+            }
+
+            $artifactRoot = 'C:\zdb-workload-log-lab\artifact'
+            if (Test-Path -LiteralPath $artifactRoot) {
+              Copy-Item -LiteralPath $artifactRoot -Destination (Join-Path $evidenceDir 'artifact') -Recurse -Force
+            }
+          }
+          catch {
+            $failureText = $_ | Out-String
+            $failureText | Set-Content -LiteralPath (Join-Path $evidenceDir 'channel-failure.txt') -Encoding utf8
+          }
+          finally {
+            [ordered]@{
+              schema = 'ephemeral-encrypted-result-status.v1'
+              success = $runSucceeded
+              run_id = $env:GITHUB_RUN_ID
+              run_attempt = $env:GITHUB_RUN_ATTEMPT
+              completed_utc = [DateTimeOffset]::UtcNow.ToString('O')
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidenceDir 'RESULT_STATUS.json') -Encoding utf8
+
+            Get-ChildItem -LiteralPath $evidenceDir -Recurse -File | Sort-Object FullName | ForEach-Object {
+              '{0}  {1}' -f ((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()), $_.FullName.Substring($evidenceDir.Length + 1).Replace('\','/')
+            } | Set-Content -LiteralPath (Join-Path $evidenceDir 'SHA256SUMS.txt') -Encoding ascii
+
+            $resultZip = Join-Path $channel 'result.zip'
+            $resultKey = Join-Path $channel 'result.key'
+            $resultEnc = Join-Path $channel 'result.enc'
+            $resultKeyEnc = Join-Path $channel 'result.key.enc'
+            Compress-Archive -Path (Join-Path $evidenceDir '*') -DestinationPath $resultZip -CompressionLevel Optimal -Force
+            $keyBytes = New-Object byte[] 32
+            [Security.Cryptography.RandomNumberGenerator]::Fill($keyBytes)
+            [IO.File]::WriteAllBytes($resultKey, $keyBytes)
+            Invoke-Checked 'openssl' @('enc','-aes-256-cbc','-salt','-pbkdf2','-iter','300000','-md','sha256','-in',$resultZip,'-out',$resultEnc,'-pass',"file:$resultKey")
+            Invoke-Checked 'openssl' @('pkeyutl','-encrypt','-pubin','-inkey',(Join-Path $workspace 'result-public.pem'),'-in',$resultKey,'-out',$resultKeyEnc,'-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256')
+
+            $publish = Join-Path $channel 'publish'
+            New-Item -ItemType Directory -Force -Path $publish | Out-Null
+            Write-Base64 $resultEnc (Join-Path $publish 'result.enc.b64')
+            Write-Base64 $resultKeyEnc (Join-Path $publish 'result.key.enc.b64')
+            (Get-FileHash -LiteralPath $resultEnc -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -LiteralPath (Join-Path $publish 'result.cipher.sha256') -Encoding ascii -NoNewline
+            (Get-FileHash -LiteralPath $resultZip -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -LiteralPath (Join-Path $publish 'result.plain.sha256') -Encoding ascii -NoNewline
+            if ($runSucceeded) { 'PASS' } else { 'FAIL' } | Set-Content -LiteralPath (Join-Path $publish 'result-status.txt') -Encoding ascii -NoNewline
+
+            git fetch --quiet origin $env:CHANNEL_BRANCH
+            git reset --hard "origin/$env:CHANNEL_BRANCH"
+            Copy-Item -LiteralPath (Join-Path $publish '*') -Destination $workspace -Force
+            git add result.enc.b64 result.key.enc.b64 result.cipher.sha256 result.plain.sha256 result-status.txt
+            git commit -m 'ci: publish encrypted Windows validation result'
+            git push origin "HEAD:$env:CHANNEL_BRANCH"
+
+            Get-ScheduledTask -TaskName 'ZdbWL-*' -ErrorAction SilentlyContinue | ForEach-Object {
+              Stop-ScheduledTask -TaskName $_.TaskName -ErrorAction SilentlyContinue
+              Unregister-ScheduledTask -TaskName $_.TaskName -Confirm:$false -ErrorAction SilentlyContinue
+            }
+            sc.exe stop PSEXESVC 2>$null | Out-Null
+            sc.exe delete PSEXESVC 2>$null | Out-Null
+            Remove-Item -LiteralPath 'C:\ProgramData\ZdbWorkloadLogLab' -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath 'C:\zdb-workload-log-lab' -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $channel -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          if (-not $runSucceeded) { throw 'Encrypted Windows validation failed; inspect the encrypted result envelope.' }

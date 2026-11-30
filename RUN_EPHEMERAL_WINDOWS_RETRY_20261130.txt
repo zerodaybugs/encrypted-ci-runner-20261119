@@ -1,4 +1,4 @@
 Retry the ephemeral encrypted Windows validation channel after a wrapper-only parser correction.
 No vulnerability details, proof material, or credentials are stored in this file.
-Trigger revision: 3
+Trigger revision: 4
 UTC date: 2026-11-30

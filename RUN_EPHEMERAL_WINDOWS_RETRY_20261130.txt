@@ -1,4 +1,4 @@
-Retry the ephemeral encrypted Windows validation channel with the corrected PsExec-safe broker launcher.
+Retry the ephemeral encrypted Windows validation channel with the portable ASCII-passphrase envelope and corrected broker launcher.
 No vulnerability details, proof material, or credentials are stored in this file.
-Trigger revision: 5
+Trigger revision: 6
 UTC date: 2026-11-30

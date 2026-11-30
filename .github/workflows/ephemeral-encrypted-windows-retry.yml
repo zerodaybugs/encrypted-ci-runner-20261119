@@ -60,6 +60,10 @@ jobs:
           $new = "  `$publicResultStatus = if (`$runSucceeded) { 'PASS' } else { 'FAIL' }`n  `$publicResultStatus | Set-Content -LiteralPath (Join-Path `$publish 'result-status.txt') -Encoding ascii -NoNewline"
           if (-not $script.Contains($old)) { throw 'Expected parser-fix target not found.' }
           $script = $script.Replace($old, $new)
+          $oldCopy = "  Copy-Item -LiteralPath (Join-Path `$publish '*') -Destination `$workspace -Force"
+          $newCopy = "  Copy-Item -Path (Join-Path `$publish '*') -Destination `$workspace -Force"
+          if (-not $script.Contains($oldCopy)) { throw 'Expected wildcard-copy fix target not found.' }
+          $script = $script.Replace($oldCopy, $newCopy)
           $runner = Join-Path $env:RUNNER_TEMP 'ephemeral-channel-fixed.ps1'
           [IO.File]::WriteAllText($runner, $script, [Text.UTF8Encoding]::new($false))
           $tokens = $null

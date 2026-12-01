@@ -1,4 +1,4 @@
-Retry the ephemeral encrypted Windows validation channel with direct exact-SDK ServerHost bootstrap, shipped IPC dispatch, and protected-target controls.
+Retry the ephemeral encrypted Windows validation channel with stage-instrumented direct exact-SDK ServerHost bootstrap, host tracing, job breakaway, shipped IPC dispatch, and protected-target controls.
 No vulnerability details, proof material, or credentials are stored in this file.
-Trigger revision: 8
-UTC date: 2026-11-30
+Trigger revision: 9
+UTC date: 2026-12-01

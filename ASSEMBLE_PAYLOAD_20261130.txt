@@ -1,4 +1,4 @@
-Assemble the instrumented ASCII-passphrase ciphertext-only payload envelope for the next one-time Windows channel.
-Expected base64 characters: 16364
-Expected ciphertext SHA-256: ec8ff89b3ccfbf39e8c7dcb6aeb017f101a43119ecf71caa37bee10cfc997bbb
-Revision: 4
+Assemble the version-5 ciphertext chunks for the direct exact-SDK ServerHost validation.
+Expected base64 characters: 19160
+Expected ciphertext SHA-256: c605131064af0baa0e45e8cbf60a814e2ef4d491128ae430d36d8be101401776
+Trigger revision: 5

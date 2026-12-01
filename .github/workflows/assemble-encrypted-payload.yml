@@ -20,12 +20,12 @@ jobs:
           ref: ephemeral/windows-junction-20261130
           fetch-depth: 0
           persist-credentials: true
-      - name: Assemble and verify ServerHost ciphertext
+      - name: Assemble and verify stage-instrumented ServerHost ciphertext
         shell: bash
         run: |
           set -euo pipefail
-          cat payload.v5.enc.b64.part-* > payload.enc.b64
-          test "$(wc -c < payload.enc.b64)" -eq 19160
+          cat payload.v6.enc.b64.part-* > payload.enc.b64
+          test "$(wc -c < payload.enc.b64)" -eq 19800
           base64 -d payload.enc.b64 > /tmp/payload.enc
           actual="$(sha256sum /tmp/payload.enc | awk '{print $1}')"
           expected="$(tr -d '\r\n' < payload.cipher.sha256)"
@@ -33,5 +33,5 @@ jobs:
           git config user.name 'Encrypted envelope assembler'
           git config user.email '80965714+zerodaybugs@users.noreply.github.com'
           git add payload.enc.b64
-          git commit -m 'ci: publish verified ServerHost encrypted payload envelope'
+          git commit -m 'ci: publish verified stage-instrumented ServerHost envelope'
           git push origin HEAD:ephemeral/windows-junction-20261130

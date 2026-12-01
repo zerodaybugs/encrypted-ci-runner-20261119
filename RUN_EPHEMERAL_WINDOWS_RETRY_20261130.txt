@@ -1,4 +1,4 @@
-Retry the ephemeral encrypted Windows validation channel with stage-instrumented direct exact-SDK ServerHost bootstrap, host tracing, job breakaway, shipped IPC dispatch, and protected-target controls.
+Retry the ephemeral encrypted Windows validation channel with explicit elevated primary token plus low-parent process attribute, exact SDK IPC dispatch, stage receipts, and protected-target controls.
 No vulnerability details, proof material, or credentials are stored in this file.
-Trigger revision: 9
+Trigger revision: 10
 UTC date: 2026-12-01

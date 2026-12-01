@@ -1,4 +1,4 @@
-Retry the ephemeral encrypted Windows validation channel with explicit elevated primary token plus low-parent process attribute, exact SDK IPC dispatch, stage receipts, and protected-target controls.
+Retry the explicit elevated-primary-token plus low-parent exact-SDK ServerHost validation using an ASCII-hex cross-platform envelope passphrase.
 No vulnerability details, proof material, or credentials are stored in this file.
-Trigger revision: 10
+Trigger revision: 11
 UTC date: 2026-12-01

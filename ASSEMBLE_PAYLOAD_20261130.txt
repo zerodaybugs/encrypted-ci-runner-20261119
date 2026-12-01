@@ -1,4 +1,5 @@
-Assemble the version-5 ciphertext chunks for the direct exact-SDK ServerHost validation.
-Expected base64 characters: 19160
-Expected ciphertext SHA-256: c605131064af0baa0e45e8cbf60a814e2ef4d491128ae430d36d8be101401776
-Trigger revision: 5
+Assemble the version-6 ciphertext chunks for the stage-instrumented direct exact-SDK ServerHost validation.
+Expected base64 characters: 19800
+Expected ciphertext SHA-256: 157fda8c819f60dc17e5d5a76167efdc559dd84212167f6ce934200ae4aa8f0c
+Expected plaintext SHA-256: c9b9021b022b712dd67ceec30ef5f4f5a342634ff2cdbed97f94540c6dea6484
+Trigger revision: 6

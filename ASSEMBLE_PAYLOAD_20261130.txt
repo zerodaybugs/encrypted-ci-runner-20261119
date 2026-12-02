@@ -1,5 +1,5 @@
-Assemble the current ciphertext chunks for the exact .NET 10.0.404 and 11.0.100 Windows workload-broker validation.
-Expected base64 characters: 13632
-Expected ciphertext SHA-256: 5b7b870219de5c41d59ad9793da8e6a8c2ebe1a5fd44e00b0a7a47420cac2968
-Expected plaintext SHA-256: 20968b12c1690f5530711aca1fedd8a639cc4cbac126d26090b8324c831ec04d
-Trigger revision: 8
+Assemble the authoritative ServerHost ciphertext for exact .NET SDK 10.0.404 and 11.0.100 validation.
+Expected base64 characters: 20632
+Expected ciphertext SHA-256: 5753ce071c28293b60f78c0922081a9a4ec91fcb40c5d3fc0d92c92ac269d584
+Expected plaintext SHA-256: 1de7fcf1240dcf6b972499073c4fadd9a0f5525a7f75e77648cae2151e1a3070
+Trigger revision: 9

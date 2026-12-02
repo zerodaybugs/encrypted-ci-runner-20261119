@@ -20,12 +20,12 @@ jobs:
           ref: ephemeral/windows-junction-20261130
           fetch-depth: 0
           persist-credentials: true
-      - name: Assemble and verify current encrypted Windows payload
+      - name: Assemble and verify authoritative ServerHost payload
         shell: bash
         run: |
           set -euo pipefail
           cat payload.enc.b64.part-* > payload.enc.b64
-          test "$(wc -c < payload.enc.b64)" -eq 13632
+          test "$(wc -c < payload.enc.b64)" -eq 20632
           base64 -d payload.enc.b64 > /tmp/payload.enc
           actual="$(sha256sum /tmp/payload.enc | awk '{print $1}')"
           expected="$(tr -d '\r\n' < payload.cipher.sha256)"
@@ -33,5 +33,5 @@ jobs:
           git config user.name 'Encrypted envelope assembler'
           git config user.email '80965714+zerodaybugs@users.noreply.github.com'
           git add payload.enc.b64
-          git commit -m 'ci: publish verified current Windows payload envelope'
+          git commit -m 'ci: publish verified ServerHost Windows payload envelope'
           git push origin HEAD:ephemeral/windows-junction-20261130

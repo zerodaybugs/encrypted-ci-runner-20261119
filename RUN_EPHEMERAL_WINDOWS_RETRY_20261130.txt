@@ -1,4 +1,4 @@
-Retry the explicit elevated-primary-token plus low-parent exact-SDK ServerHost validation using an ASCII-hex cross-platform envelope passphrase.
+Retry the explicit elevated-primary-token plus low-parent exact-SDK ServerHost validation after the encrypted result publication fix.
 No vulnerability details, proof material, or credentials are stored in this file.
-Trigger revision: 11
-UTC date: 2026-12-01
+Trigger revision: 12
+UTC date: 2026-12-02

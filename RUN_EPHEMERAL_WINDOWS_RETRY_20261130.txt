@@ -1,4 +1,4 @@
-Retry the authoritative v8 ServerHost payload using RID-aware Windows SDK dependency resolution, explicit SYSTEM primary token, and low-principal parent on exact SDK 10.0.404 and 11.0.100.
+Retry the authoritative v9 ServerHost payload using RID-aware Windows SDK dependency resolution, explicit SYSTEM primary token, low-principal parent, and race-free exit receipt on exact SDK 10.0.404 and 11.0.100.
 No vulnerability details, proof material, or credentials are stored in this file.
-Trigger revision: 14
+Trigger revision: 15
 UTC date: 2026-12-02

@@ -1,5 +1,5 @@
-Assemble the authoritative ServerHost ciphertext for exact .NET SDK 10.0.404 and 11.0.100 validation.
-Expected base64 characters: 20632
-Expected ciphertext SHA-256: 5753ce071c28293b60f78c0922081a9a4ec91fcb40c5d3fc0d92c92ac269d584
-Expected plaintext SHA-256: 1de7fcf1240dcf6b972499073c4fadd9a0f5525a7f75e77648cae2151e1a3070
-Trigger revision: 10
+Assemble the v8 RID-aware ServerHost ciphertext for exact .NET SDK 10.0.404 and 11.0.100 validation.
+Expected base64 characters: 21504
+Expected ciphertext SHA-256: 723fe442a69241a99148350d2ebcb10e2d8e10c8679e4afc5c7b4e1f17bfb35e
+Expected plaintext SHA-256: 5144cff51ef0f25a7f70db334e8a106bfe0e4bf9d812ac7f0866e12a16145caf
+Trigger revision: 11

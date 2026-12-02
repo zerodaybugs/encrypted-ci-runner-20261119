@@ -2,4 +2,4 @@ Assemble the authoritative ServerHost ciphertext for exact .NET SDK 10.0.404 and
 Expected base64 characters: 20632
 Expected ciphertext SHA-256: 5753ce071c28293b60f78c0922081a9a4ec91fcb40c5d3fc0d92c92ac269d584
 Expected plaintext SHA-256: 1de7fcf1240dcf6b972499073c4fadd9a0f5525a7f75e77648cae2151e1a3070
-Trigger revision: 9
+Trigger revision: 10

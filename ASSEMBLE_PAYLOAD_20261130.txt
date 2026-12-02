@@ -1,5 +1,5 @@
-Assemble the version-7 ciphertext chunks for explicit elevated-primary-token plus low-parent exact-SDK ServerHost validation.
-Expected base64 characters: 20632
-Expected ciphertext SHA-256: 563c91ffa7abe5aa4507cbeeccd9bab62e7f28c20d0bf7e9c631d5180b5f827d
-Expected plaintext SHA-256: a70acd41b0c92892b2deb0d61bc41773e39924950fdde0bc72abdbad7664eb0d
-Trigger revision: 7
+Assemble the current ciphertext chunks for the exact .NET 10.0.404 and 11.0.100 Windows workload-broker validation.
+Expected base64 characters: 13632
+Expected ciphertext SHA-256: 5b7b870219de5c41d59ad9793da8e6a8c2ebe1a5fd44e00b0a7a47420cac2968
+Expected plaintext SHA-256: 20968b12c1690f5530711aca1fedd8a639cc4cbac126d26090b8324c831ec04d
+Trigger revision: 8

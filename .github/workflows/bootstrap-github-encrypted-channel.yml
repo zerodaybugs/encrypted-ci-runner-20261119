@@ -1,0 +1,64 @@
+name: Bootstrap GitHub encrypted clean-room channel
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/bootstrap-github-encrypted-channel.yml
+      - GITHUB_BOOTSTRAP_TRIGGER.txt
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-public-key:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PAYLOAD_KEY_B64: ${{ secrets.PAYLOAD_KEY_B64 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require secret and publish encrypted private key plus public key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          test -n "${PAYLOAD_KEY_B64:-}" || { echo 'PAYLOAD_KEY_B64 secret is not configured'; exit 3; }
+          if [[ -s gha-rsa-public.pem && -s gha-rsa-private.enc.b64 ]]; then
+            echo 'Encrypted channel already bootstrapped.'
+            exit 0
+          fi
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          python3 - <<'PY'
+          import base64, os, pathlib
+          pathlib.Path(os.environ['RUNNER_TEMP'], 'payload-secret.bin').write_bytes(
+              base64.b64decode(os.environ['PAYLOAD_KEY_B64'], validate=True))
+          PY
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$work/private.pem"
+          openssl pkey -in "$work/private.pem" -pubout -out gha-rsa-public.pem
+          openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -md sha256 \
+            -in "$work/private.pem" -out "$work/private.pem.enc" \
+            -pass file:"$RUNNER_TEMP/payload-secret.bin"
+          base64 -w0 < "$work/private.pem.enc" > gha-rsa-private.enc.b64
+          printf '\n' >> gha-rsa-private.enc.b64
+          sha256sum gha-rsa-public.pem gha-rsa-private.enc.b64 > gha-rsa-bootstrap.sha256
+          cat > gha-rsa-metadata.json <<'EOF'
+          {
+            "purpose": "Encrypted Android clean-room payload channel",
+            "public_key": "RSA-3072",
+            "payload_key_wrap": "RSA-OAEP-SHA256",
+            "payload_cipher": "AES-256-CBC",
+            "payload_authentication": "HMAC-SHA256(iv || ciphertext)",
+            "private_key_at_rest": "AES-256-CBC PBKDF2-SHA256 200000 iterations"
+          }
+          EOF
+          rm -f "$RUNNER_TEMP/payload-secret.bin"
+          git config user.name 'GitHub encrypted clean-room bootstrap'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add gha-rsa-public.pem gha-rsa-private.enc.b64 gha-rsa-bootstrap.sha256 gha-rsa-metadata.json
+          git commit -m 'ci: publish GitHub encrypted-channel public key'
+          git push origin HEAD:main

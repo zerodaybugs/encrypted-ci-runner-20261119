@@ -1,0 +1,194 @@
+name: One-shot encrypted Android clean-room
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ephemeral-android-cleanroom.yml
+      - GITHUB_EPHEMERAL_TRIGGER.txt
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  encrypted-cleanroom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      EXCHANGE_ID: pixel-a17-20261206-r1
+    steps:
+      - name: Checkout exchange repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Publish one-shot public key and retain private key in this runner only
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          work="$RUNNER_TEMP/$EXCHANGE_ID"
+          mkdir -p "$work" exchange
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$work/private.pem"
+          openssl pkey -in "$work/private.pem" -pubout -out "exchange/$EXCHANGE_ID-public.pem"
+          sha256sum "exchange/$EXCHANGE_ID-public.pem" > "exchange/$EXCHANGE_ID-public.sha256"
+          git config user.name 'Ephemeral Android clean-room exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "exchange/$EXCHANGE_ID-public.pem" "exchange/$EXCHANGE_ID-public.sha256"
+          git commit -m "ci: publish ephemeral Android payload public key $EXCHANGE_ID"
+          git push origin HEAD:main
+          echo "EXCHANGE_WORK=$work" >> "$GITHUB_ENV"
+
+      - name: Wait for authenticated encrypted payload and decrypt in memory-backed runner storage
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          prefix="exchange/$EXCHANGE_ID"
+          files=(
+            "$prefix-payload-key.enc.b64"
+            "$prefix-payload.iv.b64"
+            "$prefix-payload.enc.b64"
+            "$prefix-payload.hmac"
+          )
+          found=0
+          for _ in $(seq 1 180); do
+            git fetch --quiet origin main
+            found=1
+            for file in "${files[@]}"; do
+              if ! git cat-file -e "origin/main:$file" 2>/dev/null; then
+                found=0
+                break
+              fi
+            done
+            [[ "$found" == 1 ]] && break
+            sleep 5
+          done
+          [[ "$found" == 1 ]] || { echo 'Encrypted payload was not supplied before timeout.'; exit 4; }
+
+          git show "origin/main:${files[0]}" > "$EXCHANGE_WORK/payload-key.enc.b64"
+          git show "origin/main:${files[1]}" > "$EXCHANGE_WORK/payload.iv.b64"
+          git show "origin/main:${files[2]}" > "$EXCHANGE_WORK/payload.enc.b64"
+          git show "origin/main:${files[3]}" > "$EXCHANGE_WORK/payload.hmac"
+          base64 -d < "$EXCHANGE_WORK/payload-key.enc.b64" > "$EXCHANGE_WORK/master-key.enc"
+          openssl pkeyutl -decrypt -inkey "$EXCHANGE_WORK/private.pem" \
+            -in "$EXCHANGE_WORK/master-key.enc" \
+            -out "$EXCHANGE_WORK/master-key.bin" \
+            -pkeyopt rsa_padding_mode:oaep \
+            -pkeyopt rsa_oaep_md:sha256 \
+            -pkeyopt rsa_mgf1_md:sha256
+          base64 -d < "$EXCHANGE_WORK/payload.iv.b64" > "$EXCHANGE_WORK/payload.iv"
+          base64 -d < "$EXCHANGE_WORK/payload.enc.b64" > "$EXCHANGE_WORK/payload.enc"
+          python3 - <<'PY'
+          import hashlib, hmac, os, pathlib
+          root = pathlib.Path(os.environ['EXCHANGE_WORK'])
+          key = (root / 'master-key.bin').read_bytes()
+          if len(key) != 64:
+              raise SystemExit('invalid master key length')
+          iv = (root / 'payload.iv').read_bytes()
+          ciphertext = (root / 'payload.enc').read_bytes()
+          expected = (root / 'payload.hmac').read_text().strip().lower()
+          actual = hmac.new(key[32:], iv + ciphertext, hashlib.sha256).hexdigest()
+          if not hmac.compare_digest(actual, expected):
+              raise SystemExit('payload HMAC mismatch')
+          (root / 'payload-aes.hex').write_text(key[:32].hex())
+          (root / 'payload-iv.hex').write_text(iv.hex())
+          PY
+          openssl enc -d -aes-256-cbc \
+            -K "$(cat "$EXCHANGE_WORK/payload-aes.hex")" \
+            -iv "$(cat "$EXCHANGE_WORK/payload-iv.hex")" \
+            -in "$EXCHANGE_WORK/payload.enc" \
+            -out "$EXCHANGE_WORK/payload.tar.gz"
+          mkdir -p "$EXCHANGE_WORK/payload"
+          tar -C "$EXCHANGE_WORK/payload" -xzf "$EXCHANGE_WORK/payload.tar.gz"
+          cd "$EXCHANGE_WORK/payload"
+          sha256sum -c PAYLOAD_SHA256SUMS.txt
+          chmod 700 run-matrix.sh
+
+      - name: Prepare hardware-virtualized Android 17 environment
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo chmod 666 /dev/kvm
+          test -r /dev/kvm -a -w /dev/kvm
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager \
+            'platform-tools' \
+            'emulator' \
+            'platforms;android-37.0' \
+            'build-tools;37.0.0' \
+            'system-images;android-37.0;aosp_atd;x86_64' \
+            > "$RUNNER_TEMP/sdk-install.log" 2>&1
+
+      - name: Execute encrypted payload without exposing plaintext output
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p /tmp/pixel-results
+          set +e
+          "$EXCHANGE_WORK/payload/run-matrix.sh" > "$RUNNER_TEMP/payload-run.log" 2>&1
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > /tmp/pixel-results/PAYLOAD_EXIT_CODE.txt
+          cp "$RUNNER_TEMP/payload-run.log" /tmp/pixel-results/payload-run.log
+          cp "$RUNNER_TEMP/sdk-install.log" /tmp/pixel-results/sdk-install.log
+          echo "PAYLOAD_RC=$rc" >> "$GITHUB_ENV"
+
+      - name: Encrypt all evidence before artifact upload
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -s "$EXCHANGE_WORK/master-key.bin"
+          mkdir -p "$RUNNER_TEMP/encrypted-results" /tmp/pixel-results
+          tar -C /tmp -czf "$EXCHANGE_WORK/results.tar.gz" pixel-results
+          openssl rand 16 > "$EXCHANGE_WORK/results.iv"
+          python3 - <<'PY'
+          import hashlib, hmac, os, pathlib
+          root = pathlib.Path(os.environ['EXCHANGE_WORK'])
+          master = (root / 'master-key.bin').read_bytes()
+          enc = hmac.new(master, b'pixel-a17-output-encryption', hashlib.sha256).digest()
+          mac = hmac.new(master, b'pixel-a17-output-authentication', hashlib.sha256).digest()
+          (root / 'results-aes.hex').write_text(enc.hex())
+          (root / 'results-mac.bin').write_bytes(mac)
+          (root / 'results-iv.hex').write_text((root / 'results.iv').read_bytes().hex())
+          PY
+          openssl enc -aes-256-cbc \
+            -K "$(cat "$EXCHANGE_WORK/results-aes.hex")" \
+            -iv "$(cat "$EXCHANGE_WORK/results-iv.hex")" \
+            -in "$EXCHANGE_WORK/results.tar.gz" \
+            -out "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-results.enc"
+          base64 -w0 < "$EXCHANGE_WORK/results.iv" \
+            > "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-results.iv.b64"
+          printf '\n' >> "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-results.iv.b64"
+          python3 - <<'PY'
+          import hashlib, hmac, os, pathlib
+          root = pathlib.Path(os.environ['EXCHANGE_WORK'])
+          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'encrypted-results'
+          iv = (root / 'results.iv').read_bytes()
+          ciphertext = (out / (os.environ['EXCHANGE_ID'] + '-results.enc')).read_bytes()
+          mac = (root / 'results-mac.bin').read_bytes()
+          (out / (os.environ['EXCHANGE_ID'] + '-results.hmac')).write_text(
+              hmac.new(mac, iv + ciphertext, hashlib.sha256).hexdigest() + '\n')
+          PY
+          sha256sum "$RUNNER_TEMP/encrypted-results/"* \
+            > "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-encrypted.sha256"
+          rm -rf /tmp/pixel-results "$EXCHANGE_WORK/payload" \
+            "$EXCHANGE_WORK/private.pem" "$EXCHANGE_WORK/master-key.bin" \
+            "$EXCHANGE_WORK/results.tar.gz" "$RUNNER_TEMP/payload-run.log"
+
+      - name: Upload ciphertext evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixel-a17-encrypted-results-r1
+          path: ${{ runner.temp }}/encrypted-results/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce payload result
+        if: always()
+        shell: bash
+        run: |
+          test "${PAYLOAD_RC:-255}" = 0

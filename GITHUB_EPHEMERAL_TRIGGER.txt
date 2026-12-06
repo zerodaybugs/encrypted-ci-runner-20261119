@@ -1,0 +1,3 @@
+One-shot ephemeral public-key exchange for an encrypted Android clean-room run.
+No vulnerability details, plaintext payload, credentials, or plaintext results are stored in this repository.
+Exchange: pixel-a17-20261206-r1

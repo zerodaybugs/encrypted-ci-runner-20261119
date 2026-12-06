@@ -14,14 +14,20 @@ permissions:
 jobs:
   encrypted-cleanroom:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
-      EXCHANGE_ID: pixel-a17-20261206-r1
+      EXCHANGE_ID: pixel-a17-20261206-r2
     steps:
       - name: Checkout exchange repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
       - name: Publish one-shot public key and retain private key in this runner only
         shell: bash
@@ -106,14 +112,28 @@ jobs:
           sha256sum -c PAYLOAD_SHA256SUMS.txt
           chmod 700 run-matrix.sh
 
-      - name: Prepare hardware-virtualized Android 17 environment
+      - name: Prepare checksum-pinned hardware-virtualized Android 17 environment
         shell: bash
         run: |
           set -Eeuo pipefail
           sudo chmod 666 /dev/kvm
           test -r /dev/kvm -a -w /dev/kvm
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager \
+          sdk="$RUNNER_TEMP/android-sdk"
+          tools_zip="$RUNNER_TEMP/android-commandlinetools.zip"
+          tools_url='https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip'
+          tools_sha='4e4c464f145a7512b57d088ac6c278c03c9eea610886b35a5e0804e74eedf583'
+          curl --fail --location --silent --show-error "$tools_url" -o "$tools_zip"
+          printf '%s  %s\n' "$tools_sha" "$tools_zip" | sha256sum -c -
+          mkdir -p "$sdk/cmdline-tools/latest" "$RUNNER_TEMP/android-commandlinetools"
+          unzip -q "$tools_zip" -d "$RUNNER_TEMP/android-commandlinetools"
+          mv "$RUNNER_TEMP/android-commandlinetools/cmdline-tools/"* "$sdk/cmdline-tools/latest/"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "$sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$sdk/platform-tools" >> "$GITHUB_PATH"
+          echo "$sdk/emulator" >> "$GITHUB_PATH"
+          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" \
             'platform-tools' \
             'emulator' \
             'platforms;android-37.0' \
@@ -182,7 +202,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pixel-a17-encrypted-results-r1
+          name: pixel-a17-encrypted-results-r2
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1

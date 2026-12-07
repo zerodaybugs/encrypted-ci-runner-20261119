@@ -1,4 +1,4 @@
-name: One-shot encrypted Windows clean-room r3
+name: One-shot encrypted Windows clean-room r4
 
 on:
   push:
@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 55
     env:
-      EXCHANGE_ID: windows-cleanroom-20261207-r3
+      EXCHANGE_ID: windows-cleanroom-20261207-r4
     steps:
       - uses: actions/checkout@v4
         with:
@@ -110,7 +110,7 @@ jobs:
           $resultsZip = Join-Path $env:EXCHANGE_WORK 'results.zip'; Compress-Archive -Path (Join-Path $plainResults '*') -DestinationPath $resultsZip -Force
           [byte[]]$master = [IO.File]::ReadAllBytes((Join-Path $env:EXCHANGE_WORK 'master-key.bin'))
           function Derive-Key([string]$label) { $h = [System.Security.Cryptography.HMACSHA256]::new($master); return [byte[]]$h.ComputeHash([Text.Encoding]::UTF8.GetBytes($label)) }
-          [byte[]]$aesKey = Derive-Key 'workload-reparse-windows-output-encryption-r3'; [byte[]]$macKey = Derive-Key 'workload-reparse-windows-output-authentication-r3'
+          [byte[]]$aesKey = Derive-Key 'workload-reparse-windows-output-encryption-r4'; [byte[]]$macKey = Derive-Key 'workload-reparse-windows-output-authentication-r4'
           [byte[]]$iv = [byte[]]::new(16); [System.Security.Cryptography.RandomNumberGenerator]::Fill($iv)
           [byte[]]$plain = [IO.File]::ReadAllBytes($resultsZip)
           $aes = [System.Security.Cryptography.Aes]::Create(); $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC; $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7; $aes.Key = $aesKey; $aes.IV = $iv
@@ -128,7 +128,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-cleanroom-encrypted-results-r3
+          name: windows-cleanroom-encrypted-results-r4
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1

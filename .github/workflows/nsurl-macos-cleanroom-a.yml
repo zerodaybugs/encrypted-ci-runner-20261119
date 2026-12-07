@@ -1,0 +1,150 @@
+name: Encrypted NSUrl macOS clean-room A
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/nsurl-macos-cleanroom-a.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  cleanroom-a:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      EXCHANGE_ID: nsurl-macos-20261207-a
+      CLEANROOM: A
+    steps:
+      - name: Checkout exchange repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Publish one-shot public key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          work="$RUNNER_TEMP/$EXCHANGE_ID"
+          mkdir -p "$work" exchange
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$work/private.pem"
+          openssl pkey -in "$work/private.pem" -pubout -out "exchange/$EXCHANGE_ID-public.pem"
+          shasum -a 256 "exchange/$EXCHANGE_ID-public.pem" > "exchange/$EXCHANGE_ID-public.sha256"
+          git config user.name 'Encrypted NSUrl macOS clean-room'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "exchange/$EXCHANGE_ID-public.pem" "exchange/$EXCHANGE_ID-public.sha256"
+          git commit -m "ci: publish NSUrl clean-room A public key"
+          for attempt in 1 2 3 4 5; do
+            git pull --rebase origin main
+            git push origin HEAD:main && break
+            test "$attempt" -lt 5
+            sleep 2
+          done
+          echo "EXCHANGE_WORK=$work" >> "$GITHUB_ENV"
+
+      - name: Receive and authenticate encrypted payload
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          prefix="exchange/$EXCHANGE_ID"
+          files=(
+            "$prefix-payload-key.enc.b64"
+            "$prefix-payload.iv.b64"
+            "$prefix-payload.enc.b64"
+            "$prefix-payload.hmac"
+          )
+          found=0
+          for _ in $(seq 1 360); do
+            git fetch --quiet origin main
+            found=1
+            for file in "${files[@]}"; do
+              git cat-file -e "origin/main:$file" 2>/dev/null || { found=0; break; }
+            done
+            [[ "$found" == 1 ]] && break
+            sleep 5
+          done
+          [[ "$found" == 1 ]] || { echo 'Encrypted payload timeout'; exit 4; }
+          git show "origin/main:${files[0]}" > "$EXCHANGE_WORK/payload-key.enc.b64"
+          git show "origin/main:${files[1]}" > "$EXCHANGE_WORK/payload.iv.b64"
+          git show "origin/main:${files[2]}" > "$EXCHANGE_WORK/payload.enc.b64"
+          git show "origin/main:${files[3]}" > "$EXCHANGE_WORK/payload.hmac"
+          openssl base64 -d -A -in "$EXCHANGE_WORK/payload-key.enc.b64" -out "$EXCHANGE_WORK/master-key.enc"
+          openssl pkeyutl -decrypt -inkey "$EXCHANGE_WORK/private.pem" -in "$EXCHANGE_WORK/master-key.enc" -out "$EXCHANGE_WORK/master-key.bin" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256
+          openssl base64 -d -A -in "$EXCHANGE_WORK/payload.iv.b64" -out "$EXCHANGE_WORK/payload.iv"
+          openssl base64 -d -A -in "$EXCHANGE_WORK/payload.enc.b64" -out "$EXCHANGE_WORK/payload.enc"
+          python3 - <<'PY'
+          import hashlib,hmac,os,pathlib
+          r=pathlib.Path(os.environ['EXCHANGE_WORK'])
+          key=(r/'master-key.bin').read_bytes(); iv=(r/'payload.iv').read_bytes(); ct=(r/'payload.enc').read_bytes()
+          assert len(key)==64 and len(iv)==16
+          expected=(r/'payload.hmac').read_text().strip().lower()
+          actual=hmac.new(key[32:],iv+ct,hashlib.sha256).hexdigest()
+          if not hmac.compare_digest(actual,expected): raise SystemExit('payload HMAC mismatch')
+          (r/'payload-aes.hex').write_text(key[:32].hex()); (r/'payload-iv.hex').write_text(iv.hex())
+          PY
+          openssl enc -d -aes-256-cbc -K "$(cat "$EXCHANGE_WORK/payload-aes.hex")" -iv "$(cat "$EXCHANGE_WORK/payload-iv.hex")" -in "$EXCHANGE_WORK/payload.enc" -out "$EXCHANGE_WORK/payload.tar.gz"
+          mkdir -p "$EXCHANGE_WORK/payload"
+          tar -C "$EXCHANGE_WORK/payload" -xzf "$EXCHANGE_WORK/payload.tar.gz"
+          cd "$EXCHANGE_WORK/payload"
+          shasum -a 256 -c PAYLOAD_SHA256SUMS.txt
+          chmod 700 run-matrix.sh
+
+      - name: Execute exact dual-release matrix
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/plain-results"
+          set +e
+          CLEANROOM="$CLEANROOM" RESULTS_DIR="$RUNNER_TEMP/plain-results" "$EXCHANGE_WORK/payload/run-matrix.sh" > "$RUNNER_TEMP/payload-run.log" 2>&1
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > "$RUNNER_TEMP/plain-results/PAYLOAD_EXIT_CODE.txt"
+          cp "$RUNNER_TEMP/payload-run.log" "$RUNNER_TEMP/plain-results/payload-run.log"
+          echo "PAYLOAD_RC=$rc" >> "$GITHUB_ENV"
+
+      - name: Encrypt all evidence
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -s "$EXCHANGE_WORK/master-key.bin"
+          mkdir -p "$RUNNER_TEMP/encrypted-results" "$RUNNER_TEMP/plain-results"
+          tar -C "$RUNNER_TEMP" -czf "$EXCHANGE_WORK/results.tar.gz" plain-results
+          openssl rand 16 > "$EXCHANGE_WORK/results.iv"
+          python3 - <<'PY'
+          import hashlib,hmac,os,pathlib
+          r=pathlib.Path(os.environ['EXCHANGE_WORK'])
+          master=(r/'master-key.bin').read_bytes()
+          enc=hmac.new(master,b'nsurl-macos-output-encryption-v1',hashlib.sha256).digest()
+          mac=hmac.new(master,b'nsurl-macos-output-authentication-v1',hashlib.sha256).digest()
+          (r/'results-aes.hex').write_text(enc.hex()); (r/'results-mac.bin').write_bytes(mac); (r/'results-iv.hex').write_text((r/'results.iv').read_bytes().hex())
+          PY
+          openssl enc -aes-256-cbc -K "$(cat "$EXCHANGE_WORK/results-aes.hex")" -iv "$(cat "$EXCHANGE_WORK/results-iv.hex")" -in "$EXCHANGE_WORK/results.tar.gz" -out "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-results.enc"
+          openssl base64 -A -in "$EXCHANGE_WORK/results.iv" -out "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-results.iv.b64"
+          printf '\n' >> "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-results.iv.b64"
+          python3 - <<'PY'
+          import hashlib,hmac,os,pathlib
+          r=pathlib.Path(os.environ['EXCHANGE_WORK']); out=pathlib.Path(os.environ['RUNNER_TEMP'])/'encrypted-results'
+          iv=(r/'results.iv').read_bytes(); ct=(out/(os.environ['EXCHANGE_ID']+'-results.enc')).read_bytes(); mac=(r/'results-mac.bin').read_bytes()
+          (out/(os.environ['EXCHANGE_ID']+'-results.hmac')).write_text(hmac.new(mac,iv+ct,hashlib.sha256).hexdigest()+'\n')
+          PY
+          shasum -a 256 "$RUNNER_TEMP/encrypted-results/"* > "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-encrypted.sha256"
+          rm -rf "$RUNNER_TEMP/plain-results" "$EXCHANGE_WORK/payload" "$EXCHANGE_WORK/private.pem" "$EXCHANGE_WORK/master-key.bin" "$EXCHANGE_WORK/results.tar.gz" "$RUNNER_TEMP/payload-run.log"
+
+      - name: Upload ciphertext evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nsurl-macos-encrypted-results-a
+          path: ${{ runner.temp }}/encrypted-results/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce result
+        if: always()
+        shell: bash
+        run: test "${PAYLOAD_RC:-255}" = 0

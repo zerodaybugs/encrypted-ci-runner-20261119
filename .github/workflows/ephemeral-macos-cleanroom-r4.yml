@@ -1,4 +1,4 @@
-name: One-shot encrypted macOS clean-room r4
+name: One-shot encrypted macOS clean-room r5
 
 on:
   push:
@@ -15,7 +15,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 55
     env:
-      EXCHANGE_ID: createdump-macos-20261207-r4
+      EXCHANGE_ID: createdump-macos-20261207-r5
     steps:
       - uses: actions/checkout@v4
         with:
@@ -118,7 +118,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: createdump-macos-encrypted-results-r4
+          name: createdump-macos-encrypted-results-r5
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1

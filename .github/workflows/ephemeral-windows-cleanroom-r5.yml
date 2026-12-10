@@ -1,0 +1,140 @@
+name: One-shot encrypted Windows clean-room r5
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ephemeral-windows-cleanroom-r5.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  encrypted-cleanroom:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    env:
+      EXCHANGE_ID: windows-cleanroom-20261210-r5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+
+      - name: Publish one-shot public key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name 'Ephemeral Windows clean-room exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git pull --rebase origin main
+          $work = Join-Path $env:RUNNER_TEMP $env:EXCHANGE_ID
+          New-Item -ItemType Directory -Force $work, (Join-Path $PWD 'exchange') | Out-Null
+          $rsa = [System.Security.Cryptography.RSA]::Create(3072)
+          [IO.File]::WriteAllBytes((Join-Path $work 'private.pk8'), $rsa.ExportPkcs8PrivateKey())
+          $publicBytes = $rsa.ExportSubjectPublicKeyInfo()
+          $publicB64 = [Convert]::ToBase64String($publicBytes, [Base64FormattingOptions]::InsertLineBreaks)
+          $publicPem = "-----BEGIN PUBLIC KEY-----`n$publicB64`n-----END PUBLIC KEY-----`n"
+          $publicPath = Join-Path $PWD ("exchange\" + $env:EXCHANGE_ID + '-public.pem')
+          [IO.File]::WriteAllText($publicPath, $publicPem, [Text.UTF8Encoding]::new($false))
+          $publicHashPath = Join-Path $PWD ("exchange\" + $env:EXCHANGE_ID + '-public.sha256')
+          ((Get-FileHash $publicPath -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($publicPath) + "`n") | Set-Content -Encoding ascii $publicHashPath
+          git add $publicPath $publicHashPath
+          git commit -m "ci: publish ephemeral Windows payload public key $env:EXCHANGE_ID"
+          git push origin HEAD:main
+          "EXCHANGE_WORK=$work" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Wait for authenticated encrypted payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $prefix = 'exchange/' + $env:EXCHANGE_ID
+          $files = @("$prefix-payload-key.enc.b64", "$prefix-payload.iv.b64", "$prefix-payload.enc.b64", "$prefix-payload.hmac")
+          $found = $false
+          for ($i = 0; $i -lt 360; $i++) {
+            git fetch --quiet origin main
+            $found = $true
+            foreach ($file in $files) { git cat-file -e "origin/main:$file" 2>$null; if ($LASTEXITCODE -ne 0) { $found = $false; break } }
+            if ($found) { break }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $found) { throw 'Encrypted payload was not supplied in time.' }
+          foreach ($file in $files) {
+            $name = [IO.Path]::GetFileName($file).Substring(($env:EXCHANGE_ID + '-').Length)
+            $content = (git show "origin/main:$file") -join "`n"
+            [IO.File]::WriteAllText((Join-Path $env:EXCHANGE_WORK $name), $content.Trim() + "`n", [Text.UTF8Encoding]::new($false))
+          }
+          $wrapped = [Convert]::FromBase64String(([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload-key.enc.b64'))).Trim())
+          $privateBytes = [IO.File]::ReadAllBytes((Join-Path $env:EXCHANGE_WORK 'private.pk8'))
+          $rsa = [System.Security.Cryptography.RSA]::Create(); $bytesRead = 0
+          $rsa.ImportPkcs8PrivateKey($privateBytes, [ref]$bytesRead)
+          [byte[]]$master = $rsa.Decrypt($wrapped, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+          if ($master.Length -ne 64) { throw 'Invalid master-key length.' }
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'master-key.bin'), $master)
+          [byte[]]$iv = [Convert]::FromBase64String(([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload.iv.b64'))).Trim())
+          [byte[]]$cipher = [Convert]::FromBase64String(([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload.enc.b64'))).Trim())
+          [byte[]]$macKey = $master[32..63]
+          $hmac = [System.Security.Cryptography.HMACSHA256]::new($macKey)
+          [byte[]]$actualMac = $hmac.ComputeHash([byte[]]($iv + $cipher))
+          [byte[]]$expectedMac = [Convert]::FromHexString(([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload.hmac'))).Trim())
+          if (-not [System.Security.Cryptography.CryptographicOperations]::FixedTimeEquals($actualMac, $expectedMac)) { throw 'Payload HMAC mismatch.' }
+          $aes = [System.Security.Cryptography.Aes]::Create(); $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC; $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7; $aes.Key = [byte[]]$master[0..31]; $aes.IV = $iv
+          [byte[]]$plain = $aes.CreateDecryptor().TransformFinalBlock($cipher, 0, $cipher.Length)
+          $payloadZip = Join-Path $env:EXCHANGE_WORK 'payload.zip'; [IO.File]::WriteAllBytes($payloadZip, $plain)
+          $payloadDir = Join-Path $env:EXCHANGE_WORK 'payload'; Expand-Archive -LiteralPath $payloadZip -DestinationPath $payloadDir -Force
+          foreach ($line in [IO.File]::ReadAllLines((Join-Path $payloadDir 'PAYLOAD_SHA256SUMS.txt'))) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line -split '  ', 2; if ($parts.Count -ne 2) { throw "Malformed payload manifest line: $line" }
+            $actual = (Get-FileHash (Join-Path $payloadDir $parts[1]) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $parts[0].ToLowerInvariant()) { throw "Payload hash mismatch: $($parts[1])" }
+          }
+
+      - name: Execute plaintext only inside runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $plainResults = Join-Path $env:RUNNER_TEMP 'plain-results'; New-Item -ItemType Directory -Force $plainResults | Out-Null
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:EXCHANGE_WORK 'payload\run-matrix.ps1') -ResultsDir $plainResults *> (Join-Path $plainResults 'payload-run.log')
+          $rc = $LASTEXITCODE
+          [IO.File]::WriteAllText((Join-Path $plainResults 'PAYLOAD_EXIT_CODE.txt'), "$rc`n", [Text.UTF8Encoding]::new($false))
+          "PAYLOAD_RC=$rc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          exit 0
+
+      - name: Encrypt all evidence
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $plainResults = Join-Path $env:RUNNER_TEMP 'plain-results'; $encryptedResults = Join-Path $env:RUNNER_TEMP 'encrypted-results'
+          New-Item -ItemType Directory -Force $plainResults, $encryptedResults | Out-Null
+          $resultsZip = Join-Path $env:EXCHANGE_WORK 'results.zip'; Compress-Archive -Path (Join-Path $plainResults '*') -DestinationPath $resultsZip -Force
+          [byte[]]$master = [IO.File]::ReadAllBytes((Join-Path $env:EXCHANGE_WORK 'master-key.bin'))
+          function Derive-Key([string]$label) { $h = [System.Security.Cryptography.HMACSHA256]::new($master); return [byte[]]$h.ComputeHash([Text.Encoding]::UTF8.GetBytes($label)) }
+          [byte[]]$aesKey = Derive-Key 'tar-win-currentga-output-encryption-r5'; [byte[]]$macKey = Derive-Key 'tar-win-currentga-output-authentication-r5'
+          [byte[]]$iv = [byte[]]::new(16); [System.Security.Cryptography.RandomNumberGenerator]::Fill($iv)
+          [byte[]]$plain = [IO.File]::ReadAllBytes($resultsZip)
+          $aes = [System.Security.Cryptography.Aes]::Create(); $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC; $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7; $aes.Key = $aesKey; $aes.IV = $iv
+          [byte[]]$cipher = $aes.CreateEncryptor().TransformFinalBlock($plain, 0, $plain.Length)
+          $encPath = Join-Path $encryptedResults ($env:EXCHANGE_ID + '-results.enc'); $ivPath = Join-Path $encryptedResults ($env:EXCHANGE_ID + '-results.iv.b64'); $hmacPath = Join-Path $encryptedResults ($env:EXCHANGE_ID + '-results.hmac')
+          [IO.File]::WriteAllBytes($encPath, $cipher); [IO.File]::WriteAllText($ivPath, [Convert]::ToBase64String($iv) + "`n", [Text.UTF8Encoding]::new($false))
+          $h = [System.Security.Cryptography.HMACSHA256]::new($macKey); $mac = $h.ComputeHash([byte[]]($iv + $cipher)); [IO.File]::WriteAllText($hmacPath, [Convert]::ToHexString($mac).ToLowerInvariant() + "`n", [Text.UTF8Encoding]::new($false))
+          $manifestPath = Join-Path $encryptedResults ($env:EXCHANGE_ID + '-encrypted.sha256')
+          $manifest = @(); foreach ($path in @($encPath, $ivPath, $hmacPath)) { $manifest += ((Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($path)) }
+          [IO.File]::WriteAllText($manifestPath, ($manifest -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+          Remove-Item -Recurse -Force $plainResults -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force (Join-Path $env:EXCHANGE_WORK 'payload') -ErrorAction SilentlyContinue
+          Remove-Item -Force (Join-Path $env:EXCHANGE_WORK 'private.pk8'), (Join-Path $env:EXCHANGE_WORK 'master-key.bin'), $resultsZip, (Join-Path $env:EXCHANGE_WORK 'payload.zip') -ErrorAction SilentlyContinue
+
+      - name: Upload ciphertext only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-cleanroom-encrypted-results-r5
+          path: ${{ runner.temp }}/encrypted-results/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce result
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:PAYLOAD_RC -ne '0') { throw "Payload failed with exit code $env:PAYLOAD_RC" }

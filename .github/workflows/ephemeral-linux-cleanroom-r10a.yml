@@ -1,4 +1,4 @@
-name: One-shot encrypted Linux clean-room r10a
+name: One-shot encrypted Linux clean-room r11a
 
 on:
   push:
@@ -15,9 +15,9 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
-      EXCHANGE_ID: linux-cleanroom-20261211-r10a
-      OUTPUT_ENC_LABEL: linux-cleanroom-output-encryption-r10a
-      OUTPUT_MAC_LABEL: linux-cleanroom-output-authentication-r10a
+      EXCHANGE_ID: linux-cleanroom-20261211-r11a
+      OUTPUT_ENC_LABEL: linux-cleanroom-output-encryption-r11a
+      OUTPUT_MAC_LABEL: linux-cleanroom-output-authentication-r11a
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -29,7 +29,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: linux-cleanroom-encrypted-results-r10a
+          name: linux-cleanroom-encrypted-results-r11a
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1

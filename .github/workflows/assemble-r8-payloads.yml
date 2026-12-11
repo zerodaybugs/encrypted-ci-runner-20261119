@@ -1,0 +1,56 @@
+name: Assemble encrypted r8 payload chunks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - exchange/linux-cleanroom-20261211-r8a-payload.enc.b64.part*
+      - exchange/linux-cleanroom-20261211-r8b-payload.enc.b64.part*
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: assemble-r8-payloads
+  cancel-in-progress: false
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Assemble complete ciphertext files when all chunks exist
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git config user.name 'Encrypted payload assembler'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git pull --rebase origin main
+          changed=0
+          for id in linux-cleanroom-20261211-r8a linux-cleanroom-20261211-r8b; do
+            out="exchange/${id}-payload.enc.b64"
+            parts=(
+              "exchange/${id}-payload.enc.b64.part01"
+              "exchange/${id}-payload.enc.b64.part02"
+              "exchange/${id}-payload.enc.b64.part03"
+            )
+            complete=1
+            for p in "${parts[@]}"; do [[ -f "$p" ]] || complete=0; done
+            if [[ "$complete" == 1 && ! -f "$out" ]]; then
+              cat "${parts[@]}" > "$out"
+              printf '\n' >> "$out"
+              base64 -d "$out" >/dev/null
+              git add "$out"
+              changed=1
+            fi
+          done
+          if [[ "$changed" == 1 ]]; then
+            git commit -m 'ci: assemble encrypted Linux clean-room payloads r8'
+            git push origin HEAD:main
+          else
+            echo 'No complete unassembled payload found.'
+          fi

@@ -1,0 +1,139 @@
+name: One-shot encrypted Linux clean-room r8a
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ephemeral-linux-cleanroom-r8a.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  encrypted-cleanroom:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      EXCHANGE_ID: linux-cleanroom-20261211-r8a
+      OUTPUT_ENC_LABEL: linux-cleanroom-output-encryption-r8a
+      OUTPUT_MAC_LABEL: linux-cleanroom-output-authentication-r8a
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+
+      - name: Publish one-shot public key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git config user.name 'Ephemeral Linux clean-room exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git pull --rebase origin main
+          work="$RUNNER_TEMP/$EXCHANGE_ID"
+          mkdir -p "$work" exchange
+          umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$work/private.pem"
+          openssl pkey -in "$work/private.pem" -pubout -out "exchange/$EXCHANGE_ID-public.pem"
+          sha256sum "exchange/$EXCHANGE_ID-public.pem" > "exchange/$EXCHANGE_ID-public.sha256"
+          git add "exchange/$EXCHANGE_ID-public.pem" "exchange/$EXCHANGE_ID-public.sha256"
+          git commit -m "ci: publish ephemeral Linux payload public key $EXCHANGE_ID"
+          git push origin HEAD:main
+          echo "EXCHANGE_WORK=$work" >> "$GITHUB_ENV"
+
+      - name: Wait for authenticated encrypted payload
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          prefix="exchange/$EXCHANGE_ID"
+          files=("$prefix-payload-key.enc.b64" "$prefix-payload.iv.b64" "$prefix-payload.enc.b64" "$prefix-payload.hmac")
+          found=0
+          for i in $(seq 1 360); do
+            git fetch --quiet origin main
+            found=1
+            for file in "${files[@]}"; do
+              git cat-file -e "origin/main:$file" 2>/dev/null || { found=0; break; }
+            done
+            [[ "$found" == 1 ]] && break
+            sleep 5
+          done
+          [[ "$found" == 1 ]] || { echo 'Encrypted payload was not supplied in time.'; exit 3; }
+          for file in "${files[@]}"; do
+            name=$(basename "$file")
+            name=${name#"$EXCHANGE_ID-"}
+            git show "origin/main:$file" > "$EXCHANGE_WORK/$name"
+          done
+          base64 -d "$EXCHANGE_WORK/payload-key.enc.b64" > "$EXCHANGE_WORK/payload-key.enc"
+          openssl pkeyutl -decrypt -inkey "$EXCHANGE_WORK/private.pem" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
+            -in "$EXCHANGE_WORK/payload-key.enc" -out "$EXCHANGE_WORK/master-key.bin"
+          [[ $(stat -c %s "$EXCHANGE_WORK/master-key.bin") == 64 ]]
+          base64 -d "$EXCHANGE_WORK/payload.iv.b64" > "$EXCHANGE_WORK/payload.iv"
+          base64 -d "$EXCHANGE_WORK/payload.enc.b64" > "$EXCHANGE_WORK/payload.enc"
+          python3 - "$EXCHANGE_WORK" <<'PY'
+          import hashlib,hmac,pathlib,sys
+          w=pathlib.Path(sys.argv[1]); master=(w/'master-key.bin').read_bytes(); iv=(w/'payload.iv').read_bytes(); cipher=(w/'payload.enc').read_bytes()
+          expected=(w/'payload.hmac').read_text().strip().lower(); actual=hmac.new(master[32:],iv+cipher,hashlib.sha256).hexdigest()
+          if not hmac.compare_digest(actual,expected): raise SystemExit('Payload HMAC mismatch')
+          PY
+          keyhex=$(head -c 32 "$EXCHANGE_WORK/master-key.bin" | xxd -p -c 256)
+          ivhex=$(xxd -p -c 256 "$EXCHANGE_WORK/payload.iv")
+          openssl enc -d -aes-256-cbc -K "$keyhex" -iv "$ivhex" -in "$EXCHANGE_WORK/payload.enc" -out "$EXCHANGE_WORK/payload.zip"
+          mkdir -p "$EXCHANGE_WORK/payload"
+          unzip -q "$EXCHANGE_WORK/payload.zip" -d "$EXCHANGE_WORK/payload"
+          (cd "$EXCHANGE_WORK/payload" && sha256sum -c PAYLOAD_SHA256SUMS.txt)
+
+      - name: Execute plaintext only inside runner
+        shell: bash
+        run: |
+          set +e
+          plain="$RUNNER_TEMP/plain-results"
+          mkdir -p "$plain"
+          bash "$EXCHANGE_WORK/payload/run-matrix.sh" "$plain" > "$plain/payload-run.log" 2>&1
+          rc=$?
+          printf '%s\n' "$rc" > "$plain/PAYLOAD_EXIT_CODE.txt"
+          echo "PAYLOAD_RC=$rc" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Encrypt all evidence
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          plain="$RUNNER_TEMP/plain-results"
+          encrypted="$RUNNER_TEMP/encrypted-results"
+          mkdir -p "$plain" "$encrypted"
+          (cd "$plain" && zip -qr "$EXCHANGE_WORK/results.zip" .)
+          python3 - "$EXCHANGE_WORK" "$OUTPUT_ENC_LABEL" "$OUTPUT_MAC_LABEL" <<'PY'
+          import hashlib,hmac,pathlib,sys
+          w=pathlib.Path(sys.argv[1]); master=(w/'master-key.bin').read_bytes()
+          (w/'out-aes.bin').write_bytes(hmac.new(master,sys.argv[2].encode(),hashlib.sha256).digest())
+          (w/'out-mac.bin').write_bytes(hmac.new(master,sys.argv[3].encode(),hashlib.sha256).digest())
+          PY
+          openssl rand 16 > "$EXCHANGE_WORK/results.iv"
+          keyhex=$(xxd -p -c 256 "$EXCHANGE_WORK/out-aes.bin")
+          ivhex=$(xxd -p -c 256 "$EXCHANGE_WORK/results.iv")
+          openssl enc -aes-256-cbc -K "$keyhex" -iv "$ivhex" -in "$EXCHANGE_WORK/results.zip" -out "$encrypted/$EXCHANGE_ID-results.enc"
+          base64 -w0 "$EXCHANGE_WORK/results.iv" > "$encrypted/$EXCHANGE_ID-results.iv.b64"; printf '\n' >> "$encrypted/$EXCHANGE_ID-results.iv.b64"
+          python3 - "$EXCHANGE_WORK" "$encrypted/$EXCHANGE_ID-results.enc" "$encrypted/$EXCHANGE_ID-results.hmac" <<'PY'
+          import hashlib,hmac,pathlib,sys
+          w=pathlib.Path(sys.argv[1]); key=(w/'out-mac.bin').read_bytes(); iv=(w/'results.iv').read_bytes(); cipher=pathlib.Path(sys.argv[2]).read_bytes()
+          pathlib.Path(sys.argv[3]).write_text(hmac.new(key,iv+cipher,hashlib.sha256).hexdigest()+'\n')
+          PY
+          sha256sum "$encrypted"/* > "$encrypted/$EXCHANGE_ID-encrypted.sha256"
+          rm -rf "$plain" "$EXCHANGE_WORK/payload" "$EXCHANGE_WORK/private.pem" "$EXCHANGE_WORK/master-key.bin" "$EXCHANGE_WORK/results.zip" "$EXCHANGE_WORK/payload.zip"
+
+      - name: Upload ciphertext only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-cleanroom-encrypted-results-r8a
+          path: ${{ runner.temp }}/encrypted-results/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce result
+        if: always()
+        shell: bash
+        run: |
+          [[ "${PAYLOAD_RC:-999}" == 0 ]] || { echo "Payload failed with exit code ${PAYLOAD_RC:-missing}"; exit 1; }

@@ -1,4 +1,4 @@
-name: One-shot encrypted .NET clean-room r12d
+name: One-shot encrypted .NET clean-room r12e
 
 on:
   push:
@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 70
     env:
-      EXCHANGE_ID: dnx-r12d-20261211-a
+      EXCHANGE_ID: dnx-r12e-20261211-a
       PAYLOAD_AUTH_SHA256: ee1af6936fad7b25faf31f3abb0f70221f695dacf9cbb959143dbb9761cd61c7
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -225,7 +225,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: dnx-r12d-encrypted-results
+          name: dnx-r12e-encrypted-results
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1

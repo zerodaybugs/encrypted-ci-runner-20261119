@@ -1,18 +1,18 @@
-name: Assemble encrypted r8 payload chunks
+name: Assemble encrypted r9 payload chunks
 
 on:
   push:
     branches: [main]
     paths:
-      - exchange/linux-cleanroom-20261211-r8a-payload.enc.b64.part*
-      - exchange/linux-cleanroom-20261211-r8b-payload.enc.b64.part*
+      - exchange/linux-cleanroom-20261211-r9a-payload.enc.b64.part*
+      - exchange/linux-cleanroom-20261211-r9b-payload.enc.b64.part*
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: assemble-r8-payloads
+  group: assemble-r9-payloads
   cancel-in-progress: false
 
 jobs:
@@ -31,7 +31,7 @@ jobs:
           git config user.email '80965714+zerodaybugs@users.noreply.github.com'
           git pull --rebase origin main
           changed=0
-          for id in linux-cleanroom-20261211-r8a linux-cleanroom-20261211-r8b; do
+          for id in linux-cleanroom-20261211-r9a linux-cleanroom-20261211-r9b; do
             out="exchange/${id}-payload.enc.b64"
             parts=(
               "exchange/${id}-payload.enc.b64.part01"
@@ -49,7 +49,7 @@ jobs:
             fi
           done
           if [[ "$changed" == 1 ]]; then
-            git commit -m 'ci: assemble encrypted Linux clean-room payloads r8'
+            git commit -m 'ci: assemble encrypted Linux clean-room payloads r9'
             git push origin HEAD:main
           else
             echo 'No complete unassembled payload found.'

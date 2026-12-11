@@ -1,4 +1,4 @@
-name: One-shot encrypted .NET clean-room r12j
+name: One-shot encrypted .NET clean-room r12k
 
 on:
   push:
@@ -15,8 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 70
     env:
-      EXCHANGE_ID: dnx-r12j-20261211-a
-      PAYLOAD_AUTH_SHA256: ee1af6936fad7b25faf31f3abb0f70221f695dacf9cbb959143dbb9761cd61c7
+      EXCHANGE_ID: dnx-r12k-20261211-a
+      PAYLOAD_AUTH_SHA256: a84be558cb9659d8344137d6065773e4a05cc94c1bc5a18383dbf81e8468867b
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -170,13 +170,51 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          clean_root=/tmp/dnx-cleanroom
+          rm -rf -- "$clean_root" /tmp/dnx-results
+          install -d -m 700 \
+            "$clean_root/bin" \
+            "$clean_root/home" \
+            "$clean_root/home/.nuget/packages" \
+            "$clean_root/xdg-config" \
+            "$clean_root/xdg-cache" \
+            "$clean_root/xdg-data" \
+            "$clean_root/xdg-runtime" \
+            "$clean_root/payload"
+          cp -a "$EXCHANGE_WORK/payload/." "$clean_root/payload/"
+          for command in dotnet node docker curl git python3 sudo; do
+            target=$(command -v "$command")
+            test -n "$target"
+            ln -s "$target" "$clean_root/bin/$command"
+          done
+          clean_dotnet_root=$(dirname "$(readlink -f "$(command -v dotnet)")")
+          clean_path="$clean_root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           mkdir -p /tmp/dnx-results
           set +e
-          "$EXCHANGE_WORK/payload/run-matrix.sh" /tmp/dnx-results > "$RUNNER_TEMP/payload-run.log" 2>&1
+          (
+            cd "$clean_root"
+            env -i \
+              PATH="$clean_path" \
+              HOME="$clean_root/home" \
+              DOTNET_ROOT="$clean_dotnet_root" \
+              DOTNET_CLI_HOME="$clean_root/home" \
+              DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+              DOTNET_NOLOGO=1 \
+              DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
+              NUGET_PACKAGES="$clean_root/home/.nuget/packages" \
+              XDG_CONFIG_HOME="$clean_root/xdg-config" \
+              XDG_CACHE_HOME="$clean_root/xdg-cache" \
+              XDG_DATA_HOME="$clean_root/xdg-data" \
+              XDG_RUNTIME_DIR="$clean_root/xdg-runtime" \
+              LANG=C.UTF-8 \
+              LC_ALL=C.UTF-8 \
+              TMPDIR=/tmp \
+              "$clean_root/payload/run-matrix.sh" /tmp/dnx-results
+          ) > "$clean_root/payload-run.log" 2>&1
           rc=$?
           set -e
           printf '%s\n' "$rc" > /tmp/dnx-results/PAYLOAD_EXIT_CODE.txt
-          cp "$RUNNER_TEMP/payload-run.log" /tmp/dnx-results/payload-run.log
+          cp "$clean_root/payload-run.log" /tmp/dnx-results/payload-run.log
           (
             cd /tmp/dnx-results
             find . -type f ! -name RESULTS_SHA256SUMS.txt -printf '%P\0' \
@@ -219,13 +257,13 @@ jobs:
           (cd "$RUNNER_TEMP/encrypted-results" && sha256sum "$EXCHANGE_ID-results.enc" "$EXCHANGE_ID-results.hmac" "$EXCHANGE_ID-results.iv.b64" > "$EXCHANGE_ID-encrypted.sha256")
           # Remove every plaintext, private, and derived-key intermediate before
           # invoking the artifact action. Only authenticated ciphertext remains.
-          rm -rf /tmp/dnx-results "$EXCHANGE_WORK" "$RUNNER_TEMP/payload-run.log"
+          rm -rf /tmp/dnx-results /tmp/dnx-cleanroom "$EXCHANGE_WORK" "$RUNNER_TEMP/payload-run.log"
 
       - name: Upload ciphertext evidence only
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: dnx-r12j-encrypted-results
+          name: dnx-r12k-encrypted-results
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1

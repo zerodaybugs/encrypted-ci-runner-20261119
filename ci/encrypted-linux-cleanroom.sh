@@ -67,10 +67,21 @@ openssl enc -d -aes-256-cbc -K "$keyhex" -iv "$ivhex" \
   -in "$work/payload.enc" -out "$work/payload.zip"
 mkdir -p "$work/payload"
 unzip -q "$work/payload.zip" -d "$work/payload"
-(cd "$work/payload" && sha256sum -c PAYLOAD_SHA256SUMS.txt)
+
+if [[ -f "$work/payload/PAYLOAD_SHA256SUMS.txt" ]]; then
+  payload_root="$work/payload"
+else
+  mapfile -t roots < <(find "$work/payload" -mindepth 1 -maxdepth 1 -type d -print)
+  [[ ${#roots[@]} == 1 && -f "${roots[0]}/PAYLOAD_SHA256SUMS.txt" ]] || {
+    echo 'Payload archive must contain PAYLOAD_SHA256SUMS.txt at root or one single top-level directory.'
+    exit 4
+  }
+  payload_root="${roots[0]}"
+fi
+(cd "$payload_root" && sha256sum -c PAYLOAD_SHA256SUMS.txt)
 
 set +e
-bash "$work/payload/run-matrix.sh" "$plain" > "$plain/payload-run.log" 2>&1
+bash "$payload_root/run-matrix.sh" "$plain" > "$plain/payload-run.log" 2>&1
 payload_rc=$?
 set -e
 printf '%s\n' "$payload_rc" > "$plain/PAYLOAD_EXIT_CODE.txt"

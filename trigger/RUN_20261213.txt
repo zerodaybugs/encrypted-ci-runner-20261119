@@ -1,1 +1,1 @@
-Trigger encrypted cleanroom-a and cleanroom-b for the current-GA WinHTTP proxy-origin matrix.
+Trigger corrected encrypted cleanroom-a and cleanroom-b for the current-GA WinHTTP proxy-origin matrix. Run generation 2.

@@ -45,20 +45,33 @@ jobs:
           set -Eeuo pipefail
           umask 077
           prefix="exchange/$EXCHANGE_ID"
-          files=("$prefix-payload-key.enc.b64" "$prefix-payload.iv.b64" "$prefix-payload.enc.b64" "$prefix-payload.hmac")
+          files=(
+            "$prefix-payload-key.enc.b64"
+            "$prefix-payload.iv.b64"
+            "$prefix-payload.hmac"
+            "$prefix-payload.enc.b64.part01"
+            "$prefix-payload.enc.b64.part02"
+            "$prefix-payload.enc.b64.part03"
+          )
           found=0
           for _ in $(seq 1 300); do
             git fetch --quiet origin main
             found=1
-            for file in "${files[@]}"; do git cat-file -e "origin/main:$file" 2>/dev/null || { found=0; break; }; done
+            for file in "${files[@]}"; do
+              git cat-file -e "origin/main:$file" 2>/dev/null || { found=0; break; }
+            done
             [[ "$found" == 1 ]] && break
             sleep 5
           done
           [[ "$found" == 1 ]] || { echo 'Encrypted payload timeout'; exit 4; }
           git show "origin/main:${files[0]}" > "$EXCHANGE_WORK/payload-key.enc.b64"
           git show "origin/main:${files[1]}" > "$EXCHANGE_WORK/payload.iv.b64"
-          git show "origin/main:${files[2]}" > "$EXCHANGE_WORK/payload.enc.b64"
-          git show "origin/main:${files[3]}" > "$EXCHANGE_WORK/payload.hmac"
+          git show "origin/main:${files[2]}" > "$EXCHANGE_WORK/payload.hmac"
+          : > "$EXCHANGE_WORK/payload.enc.b64"
+          for part in "${files[@]:3}"; do
+            git show "origin/main:$part" | tr -d '\r\n' >> "$EXCHANGE_WORK/payload.enc.b64"
+          done
+          printf '\n' >> "$EXCHANGE_WORK/payload.enc.b64"
           openssl base64 -d -A -in "$EXCHANGE_WORK/payload-key.enc.b64" -out "$EXCHANGE_WORK/master-key.enc"
           openssl pkeyutl -decrypt -inkey "$EXCHANGE_WORK/private.pem" -in "$EXCHANGE_WORK/master-key.enc" -out "$EXCHANGE_WORK/master-key.bin" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256
           openssl base64 -d -A -in "$EXCHANGE_WORK/payload.iv.b64" -out "$EXCHANGE_WORK/payload.iv"
@@ -89,43 +102,24 @@ jobs:
           (cd "$EXCHANGE_WORK/payload" && CM_BUILD_DIR="$EXCHANGE_WORK/payload" CM_BUILD_OUTPUT_DIR="$EXCHANGE_WORK/output" CM_COMMIT="$GITHUB_SHA" CM_BUILD_ID="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ./run-matrix.sh) > "$RUNNER_TEMP/payload-run.log" 2>&1
           script_rc=$?
           set -e
-
           gate_rc=1
-          if grep -qx 'R3_MATRIX_PASS' "$RUNNER_TEMP/payload-run.log" && \
-             test -f "$EXCHANGE_WORK/payload/evidence/AGGREGATE.json" && \
-             test -f "$EXCHANGE_WORK/payload/evidence/RUNNER_MANIFEST.sha256"; then
+          if grep -qx 'R3_MATRIX_PASS' "$RUNNER_TEMP/payload-run.log" && test -f "$EXCHANGE_WORK/payload/evidence/AGGREGATE.json" && test -f "$EXCHANGE_WORK/payload/evidence/RUNNER_MANIFEST.sha256"; then
             set +e
             python3 - "$EXCHANGE_WORK/payload/evidence" <<'PY'
           import hashlib,json,pathlib,sys
-          root=pathlib.Path(sys.argv[1])
-          aggregate=json.loads((root/'AGGREGATE.json').read_text())
-          expected={
-            'schema':'perfmap-macos-cleanroom.v5',
-            'platform':'macOS',
-            'onDemandAttackRuns':9,
-            'startupAttackRuns':9,
-            'noEnableControls':3,
-            'startupNoEnableControls':3,
-            'noSymlinkControls':3,
-            'secureOpenControls':1,
-            'allPassed':True,
-          }
-          for key,value in expected.items():
-            assert aggregate.get(key)==value,(key,aggregate.get(key),value)
+          root=pathlib.Path(sys.argv[1]); aggregate=json.loads((root/'AGGREGATE.json').read_text())
+          expected={'schema':'perfmap-macos-cleanroom.v5','platform':'macOS','onDemandAttackRuns':9,'startupAttackRuns':9,'noEnableControls':3,'startupNoEnableControls':3,'noSymlinkControls':3,'secureOpenControls':1,'allPassed':True}
+          for key,value in expected.items(): assert aggregate.get(key)==value,(key,aggregate.get(key),value)
           lines=(root/'RUNNER_MANIFEST.sha256').read_text().splitlines(); seen=set()
           for line in lines:
-            digest,rel=line.split('  ',1)
-            assert not pathlib.PurePosixPath(rel).is_absolute()
-            assert '..' not in pathlib.PurePosixPath(rel).parts
-            path=root/rel
-            assert path.is_file(),rel
+            digest,rel=line.split('  ',1); pure=pathlib.PurePosixPath(rel)
+            assert not pure.is_absolute() and '..' not in pure.parts
+            path=root/rel; assert path.is_file(),rel
             assert hashlib.sha256(path.read_bytes()).hexdigest()==digest,rel
             seen.add(rel)
           actual={str(p.relative_to(root)) for p in root.rglob('*') if p.is_file() and p.name!='RUNNER_MANIFEST.sha256'}
           assert seen==actual,(len(seen),len(actual),sorted(actual-seen),sorted(seen-actual))
-          receipts=aggregate['receipts']
-          ondemand=[r for r in receipts if '-ondemand-attack-r' in r['path']]
-          startup=[r for r in receipts if '-startup-attack-r' in r['path']]
+          receipts=aggregate['receipts']; ondemand=[r for r in receipts if '-ondemand-attack-r' in r['path']]; startup=[r for r in receipts if '-startup-attack-r' in r['path']]
           assert len(ondemand)==9 and all(r.get('low_helper_permission_denied')=='true' and r.get('target_changed')=='true' and r.get('PASS')=='true' for r in ondemand)
           assert len(startup)==9 and all(r.get('prepositioned_before_start')=='true' and r.get('target_changed')=='true' and r.get('PASS')=='true' for r in startup)
           print('WORKFLOW_EVIDENCE_GATE=PASS')
@@ -133,7 +127,6 @@ jobs:
             gate_rc=$?
             set -e
           fi
-
           effective_rc=1
           if [[ "$script_rc" == 0 && "$gate_rc" == 0 ]]; then effective_rc=0; fi
           printf '%s\n' "$effective_rc" > "$plain/PAYLOAD_EXIT_CODE.txt"
@@ -156,8 +149,8 @@ jobs:
           python3 - <<'PY'
           import hashlib,hmac,os,pathlib
           r=pathlib.Path(os.environ['EXCHANGE_WORK']); m=(r/'master-key.bin').read_bytes()
-          (r/'results-aes.hex').write_text(hmac.new(m,b'perfmap-macos-r3-output-encryption',hashlib.sha256).hexdigest())
-          (r/'results-mac.bin').write_bytes(hmac.new(m,b'perfmap-macos-r3-output-authentication',hashlib.sha256).digest())
+          (r/'results-aes.hex').write_text(hmac.new(m,b'perfmap-macos-r4-output-encryption',hashlib.sha256).hexdigest())
+          (r/'results-mac.bin').write_bytes(hmac.new(m,b'perfmap-macos-r4-output-authentication',hashlib.sha256).digest())
           (r/'results-iv.hex').write_text((r/'results.iv').read_bytes().hex())
           PY
           openssl enc -aes-256-cbc -K "$(cat "$EXCHANGE_WORK/results-aes.hex")" -iv "$(cat "$EXCHANGE_WORK/results-iv.hex")" -in "$EXCHANGE_WORK/results.tar.gz" -out "$encrypted/$EXCHANGE_ID-results.enc"
@@ -178,7 +171,7 @@ jobs:
           name: perfmap-macos-encrypted-results-r4-20261213
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
       - name: Enforce result
         if: always()

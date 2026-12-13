@@ -1,10 +1,12 @@
-name: One-shot encrypted Windows WinHttp realm clean-room r12
+name: Encrypted Windows WinHTTP proxy-origin current-GA cleanrooms
 
 on:
   push:
-    branches: [main]
+    branches:
+      - research/winhttp-proxy-origin-r1
     paths:
-      - .github/workflows/ephemeral-windows-winhttp-r12.yml
+      - .github/workflows/winhttp-proxy-origin-r1.yml
+      - trigger/**
   workflow_dispatch:
 
 permissions:
@@ -12,11 +14,15 @@ permissions:
 
 jobs:
   encrypted-cleanroom:
+    strategy:
+      fail-fast: false
+      matrix:
+        cleanroom: [cleanroom-a, cleanroom-b]
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
-      EXCHANGE_BASE: winhttp-realm-20261212-r12
-      PAYLOAD_AUTH_SHA256: 8fa7689487d096c0afdb846dd9f5a02f9aba9f21de6a5cbcaaf73131e6c3d209
+      EXCHANGE_BASE: winhttp-proxy-origin-20261213-r1
+      PAYLOAD_AUTH_SHA256: a142316dc69e01cf0a7b8fbdf002077e8b93ecf89f043fca9885c32bb0ff95db
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -26,8 +32,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $exchangeId = "$env:EXCHANGE_BASE-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $exchangeId = "$env:EXCHANGE_BASE-${{ matrix.cleanroom }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           "EXCHANGE_ID=$exchangeId" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $work = Join-Path $env:RUNNER_TEMP $exchangeId
+          New-Item -ItemType Directory -Force $work | Out-Null
+          "EXCHANGE_WORK=$work" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Publish one-shot public key
         shell: pwsh
@@ -35,22 +44,25 @@ jobs:
           $ErrorActionPreference = 'Stop'
           git config user.name 'Ephemeral Windows clean-room exchange'
           git config user.email '80965714+zerodaybugs@users.noreply.github.com'
-          git pull --rebase origin main
-          $work = Join-Path $env:RUNNER_TEMP $env:EXCHANGE_ID
-          New-Item -ItemType Directory -Force $work, (Join-Path $PWD 'exchange') | Out-Null
+          New-Item -ItemType Directory -Force (Join-Path $PWD 'exchange') | Out-Null
           $rsa = [System.Security.Cryptography.RSA]::Create(3072)
-          [IO.File]::WriteAllBytes((Join-Path $work 'private.pk8'), $rsa.ExportPkcs8PrivateKey())
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'private.pk8'), $rsa.ExportPkcs8PrivateKey())
           $publicBytes = $rsa.ExportSubjectPublicKeyInfo()
           $publicB64 = [Convert]::ToBase64String($publicBytes, [Base64FormattingOptions]::InsertLineBreaks)
           $publicPem = "-----BEGIN PUBLIC KEY-----`n$publicB64`n-----END PUBLIC KEY-----`n"
           $publicPath = Join-Path $PWD ("exchange\" + $env:EXCHANGE_ID + '-public.pem')
-          [IO.File]::WriteAllText($publicPath, $publicPem, [Text.UTF8Encoding]::new($false))
           $publicHashPath = Join-Path $PWD ("exchange\" + $env:EXCHANGE_ID + '-public.sha256')
-          ((Get-FileHash $publicPath -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($publicPath) + "`n") | Set-Content -Encoding ascii $publicHashPath
+          [IO.File]::WriteAllText($publicPath, $publicPem, [Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText($publicHashPath, ((Get-FileHash $publicPath -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($publicPath) + "`n"), [Text.UTF8Encoding]::new($false))
           git add $publicPath $publicHashPath
-          git commit -m "ci: publish ephemeral Windows public key $env:EXCHANGE_ID"
-          git push origin HEAD:main
-          "EXCHANGE_WORK=$work" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          git commit -m "ci: publish ephemeral public key $env:EXCHANGE_ID"
+          for ($i = 0; $i -lt 12; $i++) {
+            git pull --rebase origin $env:GITHUB_REF_NAME
+            git push origin "HEAD:$env:GITHUB_REF_NAME"
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Start-Sleep -Seconds 2
+          }
+          throw 'Could not publish the ephemeral public key.'
 
       - name: Wait for authenticated encrypted payload
         shell: pwsh
@@ -59,11 +71,11 @@ jobs:
           $prefix = 'exchange/' + $env:EXCHANGE_ID
           $files = @("$prefix-payload-key.enc.b64", "$prefix-payload.iv.b64", "$prefix-payload.enc.b64", "$prefix-payload.hmac")
           $found = $false
-          for ($i = 0; $i -lt 420; $i++) {
-            git fetch --quiet origin main
+          for ($i = 0; $i -lt 480; $i++) {
+            git fetch --quiet origin $env:GITHUB_REF_NAME
             $found = $true
             foreach ($file in $files) {
-              git cat-file -e "origin/main:$file" 2>$null
+              git cat-file -e "origin/$env:GITHUB_REF_NAME`:$file" 2>$null
               if ($LASTEXITCODE -ne 0) { $found = $false; break }
             }
             if ($found) { break }
@@ -73,7 +85,7 @@ jobs:
 
           foreach ($file in $files) {
             $name = [IO.Path]::GetFileName($file).Substring(($env:EXCHANGE_ID + '-').Length)
-            $content = (git show "origin/main:$file") -join "`n"
+            $content = (git show "origin/$env:GITHUB_REF_NAME`:$file") -join "`n"
             [IO.File]::WriteAllText((Join-Path $env:EXCHANGE_WORK $name), $content.Trim() + "`n", [Text.UTF8Encoding]::new($false))
           }
 
@@ -110,7 +122,7 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [IO.Compression.ZipFile]::OpenRead($payloadZip)
           try {
-            if ($archive.Entries.Count -gt 500) { throw 'Invalid encrypted payload.' }
+            if ($archive.Entries.Count -gt 100) { throw 'Invalid encrypted payload.' }
             [long]$totalLength = 0
             $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             foreach ($entry in $archive.Entries) {
@@ -130,39 +142,30 @@ jobs:
               if ($name.EndsWith('/')) {
                 New-Item -ItemType Directory -Force $destination | Out-Null
               } else {
-                $parent = Split-Path -Parent $destination
-                New-Item -ItemType Directory -Force $parent | Out-Null
+                New-Item -ItemType Directory -Force (Split-Path -Parent $destination) | Out-Null
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $true)
               }
             }
-          }
-          finally { $archive.Dispose() }
+          } finally { $archive.Dispose() }
 
           $manifestPath = Join-Path $payloadDir 'PAYLOAD_SHA256SUMS.txt'
-          if (-not (Test-Path -LiteralPath $manifestPath) -or (Get-Item $manifestPath).Length -gt 262144) { throw 'Invalid encrypted payload.' }
+          if (-not (Test-Path -LiteralPath $manifestPath)) { throw 'Invalid encrypted payload.' }
           $manifestEntries = @{}
           foreach ($line in [IO.File]::ReadAllLines($manifestPath)) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
             if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') { throw 'Invalid encrypted payload.' }
             $relative = $Matches[2].Replace('\', '/')
-            if ([IO.Path]::IsPathRooted($relative) -or $relative.Contains(':')) { throw 'Invalid encrypted payload.' }
-            $parts = @($relative.Split('/', [StringSplitOptions]::RemoveEmptyEntries))
-            if ($parts.Count -eq 0 -or $parts -contains '..' -or $parts -contains '.') { throw 'Invalid encrypted payload.' }
-            $normalized = $parts -join '/'
-            if ($normalized -eq 'PAYLOAD_SHA256SUMS.txt' -or $manifestEntries.ContainsKey($normalized)) { throw 'Invalid encrypted payload.' }
-            $manifestEntries[$normalized] = $Matches[1].ToLowerInvariant()
+            if ($relative -eq 'PAYLOAD_SHA256SUMS.txt' -or $manifestEntries.ContainsKey($relative)) { throw 'Invalid encrypted payload.' }
+            $manifestEntries[$relative] = $Matches[1].ToLowerInvariant()
           }
-
           $actualFiles = @(Get-ChildItem -LiteralPath $payloadDir -Recurse -File | Where-Object { $_.FullName -ne $manifestPath })
           if ($actualFiles.Count -ne $manifestEntries.Count) { throw 'Invalid encrypted payload.' }
           foreach ($file in $actualFiles) {
-            if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Invalid encrypted payload.' }
             $relative = [IO.Path]::GetRelativePath($payloadDir, $file.FullName).Replace('\', '/')
             if (-not $manifestEntries.ContainsKey($relative)) { throw 'Invalid encrypted payload.' }
             $actual = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actual -ne $manifestEntries[$relative]) { throw 'Invalid encrypted payload.' }
           }
-
           $authPath = Join-Path $payloadDir 'AUTH_TOKEN.bin'
           if (-not (Test-Path -LiteralPath $authPath) -or (Get-Item $authPath).Length -ne 32) { throw 'Invalid encrypted payload.' }
           [byte[]]$actualAuth = [System.Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($authPath))
@@ -181,50 +184,31 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $githubEnvPath = $env:GITHUB_ENV
           Remove-Item -LiteralPath (Join-Path $PWD '.git') -Recurse -Force
           $plainResults = Join-Path $env:RUNNER_TEMP 'plain-results'
           New-Item -ItemType Directory -Force $plainResults | Out-Null
+          $payloadDir = Join-Path $env:EXCHANGE_WORK 'payload'
           $stdoutPath = Join-Path $plainResults 'payload-run.stdout.txt'
           $stderrPath = Join-Path $plainResults 'payload-run.stderr.txt'
-
           $psi = [Diagnostics.ProcessStartInfo]::new()
           $psi.FileName = (Get-Command pwsh).Source
           $psi.UseShellExecute = $false
           $psi.RedirectStandardOutput = $true
           $psi.RedirectStandardError = $true
-          $psi.WorkingDirectory = Join-Path $env:EXCHANGE_WORK 'payload'
-          $psi.ArgumentList.Add('-NoLogo')
-          $psi.ArgumentList.Add('-NoProfile')
-          $psi.ArgumentList.Add('-NonInteractive')
-          $psi.ArgumentList.Add('-ExecutionPolicy')
-          $psi.ArgumentList.Add('Bypass')
-          $psi.ArgumentList.Add('-File')
-          $psi.ArgumentList.Add((Join-Path $env:EXCHANGE_WORK 'payload\run-matrix.ps1'))
-          $psi.ArgumentList.Add('-ResultsDir')
-          $psi.ArgumentList.Add($plainResults)
-
+          $psi.WorkingDirectory = $payloadDir
+          foreach ($arg in @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $payloadDir 'run-matrix.ps1'),'-ResultsDir',$plainResults,'-CleanroomLabel','${{ matrix.cleanroom }}')) { $psi.ArgumentList.Add($arg) }
           $allowed = @('PATH','SystemRoot','WINDIR','TEMP','TMP','HOME','USERPROFILE','ProgramFiles','ProgramFiles(x86)','ProgramW6432','CommonProgramFiles','CommonProgramFiles(x86)','LOCALAPPDATA','APPDATA','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','PATHEXT','ComSpec','DOTNET_ROOT','DOTNET_ROOT_X64','NUGET_PACKAGES')
-          $saved = @{}
-          foreach ($name in $allowed) {
-            $value = [Environment]::GetEnvironmentVariable($name)
-            if ($null -ne $value) { $saved[$name] = $value }
-          }
-          $psi.Environment.Clear()
-          foreach ($entry in $saved.GetEnumerator()) { $psi.Environment[$entry.Key] = $entry.Value }
-          $psi.Environment['CI'] = 'true'
-
+          $saved = @{}; foreach ($name in $allowed) { $value = [Environment]::GetEnvironmentVariable($name); if ($null -ne $value) { $saved[$name] = $value } }
+          $psi.Environment.Clear(); foreach ($entry in $saved.GetEnumerator()) { $psi.Environment[$entry.Key] = $entry.Value }; $psi.Environment['CI'] = 'true'
           $process = [Diagnostics.Process]::new(); $process.StartInfo = $psi
           if (-not $process.Start()) { throw 'Payload process could not start.' }
-          $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-          $stderrTask = $process.StandardError.ReadToEndAsync()
-          $process.WaitForExit()
-          $stdoutTask.Wait(); $stderrTask.Wait()
+          $stdoutTask = $process.StandardOutput.ReadToEndAsync(); $stderrTask = $process.StandardError.ReadToEndAsync()
+          $process.WaitForExit(); $stdoutTask.Wait(); $stderrTask.Wait()
           [IO.File]::WriteAllText($stdoutPath, $stdoutTask.Result, [Text.UTF8Encoding]::new($false))
           [IO.File]::WriteAllText($stderrPath, $stderrTask.Result, [Text.UTF8Encoding]::new($false))
           $rc = $process.ExitCode
           [IO.File]::WriteAllText((Join-Path $plainResults 'PAYLOAD_EXIT_CODE.txt'), "$rc`n", [Text.UTF8Encoding]::new($false))
-          "PAYLOAD_RC=$rc" | Out-File -FilePath $githubEnvPath -Encoding utf8 -Append
+          "PAYLOAD_RC=$rc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           exit 0
 
       - name: Encrypt all evidence
@@ -235,37 +219,27 @@ jobs:
           $plainResults = Join-Path $env:RUNNER_TEMP 'plain-results'
           $encryptedResults = Join-Path $env:RUNNER_TEMP 'encrypted-results'
           New-Item -ItemType Directory -Force $plainResults, $encryptedResults | Out-Null
+          if (-not (Get-ChildItem -LiteralPath $plainResults -Force -ErrorAction SilentlyContinue)) { [IO.File]::WriteAllText((Join-Path $plainResults 'NO_RESULTS.txt'), "No plaintext result files were produced.`n", [Text.UTF8Encoding]::new($false)) }
           $resultsZip = Join-Path $env:EXCHANGE_WORK 'results.zip'
           Compress-Archive -Path (Join-Path $plainResults '*') -DestinationPath $resultsZip -Force
           [byte[]]$master = [IO.File]::ReadAllBytes((Join-Path $env:EXCHANGE_WORK 'master-key.bin'))
           if ($master.Length -ne 64) { throw 'Evidence encryption unavailable.' }
-          function Derive-Key([string]$label) {
-            $h = [System.Security.Cryptography.HMACSHA256]::new($master)
-            return [byte[]]$h.ComputeHash([Text.Encoding]::UTF8.GetBytes($label))
-          }
-          [byte[]]$aesKey = Derive-Key 'winhttp-realm-output-encryption-r12'
-          [byte[]]$macKey = Derive-Key 'winhttp-realm-output-authentication-r12'
+          function Derive-Key([string]$label) { $h = [System.Security.Cryptography.HMACSHA256]::new($master); return [byte[]]$h.ComputeHash([Text.Encoding]::UTF8.GetBytes($label)) }
+          [byte[]]$aesKey = Derive-Key 'winhttp-proxy-origin-output-encryption-r1'
+          [byte[]]$macKey = Derive-Key 'winhttp-proxy-origin-output-authentication-r1'
           [byte[]]$iv = [byte[]]::new(16); [System.Security.Cryptography.RandomNumberGenerator]::Fill($iv)
           [byte[]]$plain = [IO.File]::ReadAllBytes($resultsZip)
-          $aes = [System.Security.Cryptography.Aes]::Create()
-          $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
-          $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
-          $aes.Key = $aesKey; $aes.IV = $iv
+          $aes = [System.Security.Cryptography.Aes]::Create(); $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC; $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7; $aes.Key = $aesKey; $aes.IV = $iv
           [byte[]]$cipher = $aes.CreateEncryptor().TransformFinalBlock($plain, 0, $plain.Length)
           $encPath = Join-Path $encryptedResults ($env:EXCHANGE_ID + '-results.enc')
           $ivPath = Join-Path $encryptedResults ($env:EXCHANGE_ID + '-results.iv.b64')
           $hmacPath = Join-Path $encryptedResults ($env:EXCHANGE_ID + '-results.hmac')
           [IO.File]::WriteAllBytes($encPath, $cipher)
           [IO.File]::WriteAllText($ivPath, [Convert]::ToBase64String($iv) + "`n", [Text.UTF8Encoding]::new($false))
-          $h = [System.Security.Cryptography.HMACSHA256]::new($macKey)
-          $mac = $h.ComputeHash([byte[]]($iv + $cipher))
+          $h = [System.Security.Cryptography.HMACSHA256]::new($macKey); $mac = $h.ComputeHash([byte[]]($iv + $cipher))
           [IO.File]::WriteAllText($hmacPath, [Convert]::ToHexString($mac).ToLowerInvariant() + "`n", [Text.UTF8Encoding]::new($false))
-          $manifestPath = Join-Path $encryptedResults ($env:EXCHANGE_ID + '-encrypted.sha256')
-          $manifest = @()
-          foreach ($path in @($encPath, $ivPath, $hmacPath)) {
-            $manifest += ((Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($path))
-          }
-          [IO.File]::WriteAllText($manifestPath, ($manifest -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+          $manifest = @(); foreach ($path in @($encPath,$ivPath,$hmacPath)) { $manifest += ((Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($path)) }
+          [IO.File]::WriteAllText((Join-Path $encryptedResults ($env:EXCHANGE_ID + '-encrypted.sha256')), ($manifest -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
           Remove-Item -Recurse -Force $plainResults -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force $env:EXCHANGE_WORK -ErrorAction SilentlyContinue
 
@@ -273,10 +247,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: winhttp-realm-encrypted-results-r12-${{ github.run_id }}-${{ github.run_attempt }}
+          name: winhttp-proxy-origin-${{ matrix.cleanroom }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1
+          compression-level: 0
 
       - name: Enforce result
         if: always()

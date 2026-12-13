@@ -1,4 +1,0 @@
-Trigger the secret-bound RSA public-key bootstrap for an encrypted Android clean-room validation.
-No vulnerability details, proof material, credentials, or plaintext payload are stored in this file.
-UTC date: 2026-12-06
-Trigger revision: 3

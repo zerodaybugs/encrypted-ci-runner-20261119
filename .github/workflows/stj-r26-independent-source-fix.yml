@@ -1,0 +1,178 @@
+name: STJ r26 independent source-build fix and exact-revert matrix
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/stj-r26-independent-source-fix.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RELEASE_COMMIT: ee358105ac01d75539f3b08a5afd8230664af4ff
+      EXPECTED_STOCK_NET10_SHA256: 023505668d941d292d6cbdb1eacb6bea92948f2b29046dfcc6ee39a7239265bb
+      EXPECTED_STOCK_NET11_SHA256: ddb075b8177343e3f999b21ba5202882e73a9562cbccfc98584eed25fe45a26c
+      EXPECTED_FIXED_SHA256: 3d57728c10ab3c719db242421de9caa7ca6c666ac68c3ae170a147a6aa0b79d0
+      EXPECTED_REVERT_SHA256: 0d4003af35d84572847ea30f7444271414b476dc6da8e039b7b55662caab0b94
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Reconstruct manifest-bound canonical harness and patch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/stj-r26/harness" "$RUNNER_TEMP/stj-r26/evidence"
+          cat > "$RUNNER_TEMP/stj-r26/Program.cs.gz.b64" <<'B64'
+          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
+          B64
+          cat > "$RUNNER_TEMP/stj-r26/StjCrossContract.csproj.gz.b64" <<'B64'
+          H4sICIAxH2sCA1N0akNyb3NzQ29udHJhY3QuY3Nwcm9qAHWRTWvCQBCG7/6KJRRSL0m9bxZErO2hItTieZKMsnXdCbOTSvvru9sGDyFen3nmg3f0jukTG1Hv7bnK3mzDFOgoxXa9LyIqDlhnZqaUjl6HLN8bpr5LJLIXYI8h7IFPKM8MF7wSn9WKfGvFkq+y/OFxWprnqqpUnmfGoywWxZMup8Vh1ZjenavL6QGvl87ZxspHsP4UDHqoHepyhP/dbe9cKt+sGxiOYQQ5xP2pZxnWzMTBCPdRna4NN/gvYAteNo5qcPYHUkpD451iyr4chf8H0tfM7Bdg8q1PwAEAAA==
+          B64
+          cat > "$RUNNER_TEMP/stj-r26/fix.patch.gz.b64" <<'B64'
+          H4sICIAxH2sCA3RhcmdldC1jb250cmFjdC1yZWZlcmVuY2UtdmFsaWRhdGlvbi12Mi5wYXRjaADtWFtv2kgUfudXnEp9AAHmjkHbVI2SbptIm0SBto/VYB8n7hqPNTOmYav8954ZG2wwKKwWiKINLzOey7l/38zg+p4H9fqdr4A1pHAagT8RTPgoG6O5VDi1xvigrEvJQzOdDDb0YMMMjlD4LPD/YcqnrzMezlAoFJK6QYCOGdULs8/lGsuRMHkGpSU/dPEBXA/Rbtody2r2PKdj2za0ms1+t1uq1+vPEo1StVp9noh8+AD1Vq9ds6GaNDQQCa5oKbogFYl1INmf7no3/hjgFEP1Hj6hSvvL2bJAD74JX+FIMedvI6EEJdj08z0o63m0zmIhSIr1FyrmMsVuBI9I3PyKTVHCyQlsmrBu0atslvyrVIctvxkLYoQT49MidhSKW5Q8mCGJRLLEwQv33TgL2XvjlrG18kepumfZP2j5eB7hRejxGuQ1bVNEi1QsQlAixi2rHinq7rEwfu6bPhPzI2J8s9IU414T+6w5dC0LW9jxus4RMb7FsMNjfItig3G7azBumh0wbsCd/y5f5qoUVNqpvFRsZ6HaP7bzsl8gtq8nP6gy0uYcPRYH6pCwfkpfiuhhZzhsDZhjWW1sTgY4aB0Q0U/adAAwP6lT43hgjupBelL7IU2FLABOq4TvIkw4D+A6HIv5LTLXlPYX5Q20Zj2AgspLNzXQVWlwPOapltpLBfP+IXxA4Bo2bjUNG5vmNY8vMo9HIuBvvrq/YYLCT3Pkp0sLJZnmKC6Oxsq7GrG4fLm9jjfwiKoHjt3tu+3+sah6Z0MPzd87G2LooDM0dGCaPB1IZAFd0f4rK7zywbF4PTmeW4Xz+TWR/1tiLzjDXOszC90AF6nYF3vvpCml6BZOuu2O7VmW1+9O2u323t/Hu1mzLx7eTZvGaK9nyDZpVjCaPIRn3HfhK8mhTcvNf3JxKgTL3tXllfcyOIterbReT/nSWmJpXekYtsNG+5L9mYaVDD+7Sll5uhdxU1CQQ/+KN+c4ie+sUynJ1fIbTUrcK48r1oX8qpGrpa7Db2VLQlE548CXEHIFYRwEtNOkpz+oDSk91LSam/Lzr0K1Ygs3J/OSZdasSaUW6UZLXihad6/o0Ylxhpat0tzYcLhr4rQmQ4l56SnOTZmLgj1LJBQ4NBNPJmTrtlWj/jlMOfdQvghnutrPmFQfHxyMNJ4q6xaZ1NiDWp9SYw9r7fZ+U5P5udxYSxJlfUKlC6tcqcGy4jaRfBoiN3k4vym4Xl2NmT4y81Cwbngwn3IR3fuOHluUgy7RbVMi7VRWRf/akB3KcbV4tlY3xyAtRLodkPPnxGozdPMYLhciw2MF39Nm0wn7WBxKs3/F1SiOIk7k5ebSv6uxjQacwlud4GkslQHzZB4xKUHdI0RZ4DRFKsEIf9wDX0lKlBMwQZcixcQdKmur/FEsPOYgsBDiUC5sXYSJOnGo/GlySQImYcoCj4spzVyOrq+oSKN4m/TxveA/P2MQ6Wjrvo7yMgrfz1EujpQvIZsE2RPbAG21flL2eyr0hUJcXEo20UMKWGoeS78BM7ycjrEbAAA=
+          B64
+          base64 -d "$RUNNER_TEMP/stj-r26/Program.cs.gz.b64" | gzip -d > "$RUNNER_TEMP/stj-r26/harness/Program.cs"
+          base64 -d "$RUNNER_TEMP/stj-r26/StjCrossContract.csproj.gz.b64" | gzip -d > "$RUNNER_TEMP/stj-r26/harness/StjCrossContract.csproj"
+          base64 -d "$RUNNER_TEMP/stj-r26/fix.patch.gz.b64" | gzip -d > "$RUNNER_TEMP/stj-r26/fix.patch"
+          cd "$RUNNER_TEMP/stj-r26"
+          echo 'f3181a0a8679b431faf71c9a91387d5956ec96958ac66db0fbb012e61d70d746  harness/Program.cs' | sha256sum -c -
+          echo 'dd8f3550e83c4aa0023baeb01d10123cc082a7987539618d7c72e9dca391881c  harness/StjCrossContract.csproj' | sha256sum -c -
+          echo 'c2d28b339000c7591c49862e25b161af2691b9bb63525df542a8abf3e596c9e2  fix.patch' | sha256sum -c -
+
+      - name: Verify exact current SDKs and shipping assemblies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          dotnet --list-sdks | tee "$RUNNER_TEMP/stj-r26/evidence/dotnet-list-sdks.txt"
+          dotnet --list-runtimes | tee "$RUNNER_TEMP/stj-r26/evidence/dotnet-list-runtimes.txt"
+          DOTNET_ROOT_REAL="$(dirname "$(readlink -f "$(command -v dotnet)")")"
+          echo "DOTNET_ROOT_REAL=$DOTNET_ROOT_REAL" >> "$GITHUB_ENV"
+          test -f "$DOTNET_ROOT_REAL/shared/Microsoft.NETCore.App/10.0.16/System.Text.Json.dll"
+          test -f "$DOTNET_ROOT_REAL/shared/Microsoft.NETCore.App/11.0.1/System.Text.Json.dll"
+          echo "$EXPECTED_STOCK_NET10_SHA256  $DOTNET_ROOT_REAL/shared/Microsoft.NETCore.App/10.0.16/System.Text.Json.dll" | sha256sum -c -
+          echo "$EXPECTED_STOCK_NET11_SHA256  $DOTNET_ROOT_REAL/shared/Microsoft.NETCore.App/11.0.1/System.Text.Json.dll" | sha256sum -c -
+
+      - name: Run stock .NET 10 and .NET 11 matrices
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP/stj-r26/harness"
+          printf '{"sdk":{"version":"10.0.405","rollForward":"disable"}}\n' > global.json
+          dotnet restore StjCrossContract.csproj -p:HarnessTargetFramework=net10.0 --nologo
+          dotnet build StjCrossContract.csproj -c Release -p:HarnessTargetFramework=net10.0 --no-restore --nologo
+          for n in 1 2 3; do HARNESS_SDK=10.0.405 dotnet bin/Release/net10.0/StjCrossContract.dll | tee "$RUNNER_TEMP/stj-r26/evidence/stock-net10-run${n}.log"; done
+          printf '{"sdk":{"version":"11.0.101","rollForward":"disable"}}\n' > global.json
+          dotnet restore StjCrossContract.csproj -p:HarnessTargetFramework=net11.0 --nologo
+          dotnet build StjCrossContract.csproj -c Release -p:HarnessTargetFramework=net11.0 --no-restore --nologo
+          for n in 1 2 3; do HARNESS_SDK=11.0.101 dotnet bin/Release/net11.0/StjCrossContract.dll | tee "$RUNNER_TEMP/stj-r26/evidence/stock-net11-run${n}.log"; done
+          test "$(grep -hxc 'RESULT=PASS' "$RUNNER_TEMP"/stj-r26/evidence/stock-net*-run*.log)" = 6
+
+      - name: Clone exact release source and apply causal patch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP/stj-r26"
+          git clone --filter=blob:none --no-checkout https://github.com/dotnet/runtime.git runtime-src
+          git -C runtime-src fetch --depth 1 origin "$RELEASE_COMMIT"
+          git -C runtime-src checkout --detach "$RELEASE_COMMIT"
+          test "$(git -C runtime-src rev-parse HEAD)" = "$RELEASE_COMMIT"
+          git -C runtime-src status --porcelain=v1 | tee evidence/source-clean-before.txt
+          test ! -s evidence/source-clean-before.txt
+          git -C runtime-src apply --check ../fix.patch
+          git -C runtime-src apply ../fix.patch
+          git -C runtime-src diff --check
+          git -C runtime-src diff --binary > evidence/applied-fix.diff
+          test -s evidence/applied-fix.diff
+
+      - name: Build source-fixed System.Text.Json
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP/stj-r26/runtime-src"
+          ./build.sh -projects src/libraries/System.Text.Json/src/System.Text.Json.csproj -c Release 2>&1 | tee "$RUNNER_TEMP/stj-r26/evidence/source-fixed-build.log"
+          FIXED_DLL="$RUNNER_TEMP/stj-r26/runtime-src/artifacts/bin/System.Text.Json/Release/net11.0/System.Text.Json.dll"
+          test -f "$FIXED_DLL"
+          sha256sum "$FIXED_DLL" | tee "$RUNNER_TEMP/stj-r26/evidence/source-fixed-dll.sha256"
+          test "$(sha256sum "$FIXED_DLL" | awk '{print $1}')" = "$EXPECTED_FIXED_SHA256"
+          echo "FIXED_DLL=$FIXED_DLL" >> "$GITHUB_ENV"
+
+      - name: Run source-fixed matrix against all reference paths and first-party sinks
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          RUNTIME_ROOT="$RUNNER_TEMP/stj-r26/runtime-root"
+          mkdir -p "$RUNTIME_ROOT"
+          cp -a "$DOTNET_ROOT_REAL/dotnet" "$DOTNET_ROOT_REAL/host" "$DOTNET_ROOT_REAL/shared" "$RUNTIME_ROOT/"
+          cp "$FIXED_DLL" "$RUNTIME_ROOT/shared/Microsoft.NETCore.App/11.0.1/System.Text.Json.dll"
+          echo "$EXPECTED_FIXED_SHA256  $RUNTIME_ROOT/shared/Microsoft.NETCore.App/11.0.1/System.Text.Json.dll" | sha256sum -c -
+          for n in 1 2 3; do DOTNET_ROOT="$RUNTIME_ROOT" EXPECT_FIXED=1 HARNESS_SDK=11.0.101 "$RUNTIME_ROOT/dotnet" "$RUNNER_TEMP/stj-r26/harness/bin/Release/net11.0/StjCrossContract.dll" | tee "$RUNNER_TEMP/stj-r26/evidence/fixed-net11-run${n}.log"; done
+          test "$(grep -hxc 'RESULT=PASS' "$RUNNER_TEMP"/stj-r26/evidence/fixed-net11-run*.log)" = 3
+          echo "RUNTIME_ROOT=$RUNTIME_ROOT" >> "$GITHUB_ENV"
+
+      - name: Exact source revert, clean rebuild and vulnerable restoration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP/stj-r26/runtime-src"
+          git apply -R "$RUNNER_TEMP/stj-r26/fix.patch"
+          git diff --exit-code
+          git status --porcelain=v1 | tee "$RUNNER_TEMP/stj-r26/evidence/source-clean-after-revert.txt"
+          test ! -s "$RUNNER_TEMP/stj-r26/evidence/source-clean-after-revert.txt"
+          rm -rf artifacts/bin/System.Text.Json artifacts/obj/System.Text.Json
+          ./build.sh -projects src/libraries/System.Text.Json/src/System.Text.Json.csproj -c Release 2>&1 | tee "$RUNNER_TEMP/stj-r26/evidence/source-revert-build.log"
+          REVERT_DLL="$RUNNER_TEMP/stj-r26/runtime-src/artifacts/bin/System.Text.Json/Release/net11.0/System.Text.Json.dll"
+          test -f "$REVERT_DLL"
+          sha256sum "$REVERT_DLL" | tee "$RUNNER_TEMP/stj-r26/evidence/source-revert-dll.sha256"
+          test "$(sha256sum "$REVERT_DLL" | awk '{print $1}')" = "$EXPECTED_REVERT_SHA256"
+          cp "$REVERT_DLL" "$RUNTIME_ROOT/shared/Microsoft.NETCore.App/11.0.1/System.Text.Json.dll"
+          echo "$EXPECTED_REVERT_SHA256  $RUNTIME_ROOT/shared/Microsoft.NETCore.App/11.0.1/System.Text.Json.dll" | sha256sum -c -
+          for n in 1 2 3; do DOTNET_ROOT="$RUNTIME_ROOT" HARNESS_SDK=11.0.101 "$RUNTIME_ROOT/dotnet" "$RUNNER_TEMP/stj-r26/harness/bin/Release/net11.0/StjCrossContract.dll" | tee "$RUNNER_TEMP/stj-r26/evidence/revert-net11-run${n}.log"; done
+          test "$(grep -hxc 'RESULT=PASS' "$RUNNER_TEMP"/stj-r26/evidence/revert-net11-run*.log)" = 3
+
+      - name: Generate independent receipt
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP/stj-r26/evidence"
+          python3 - <<'PY'
+          import glob, hashlib, json, os, pathlib
+          root=pathlib.Path('.')
+          rows=[]
+          for p in sorted(root.glob('*run*.log')):
+              t=p.read_text(errors='replace')
+              rows.append({'file':p.name,'result_pass':t.count('RESULT=PASS'),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()})
+          receipt={
+            'schema':'stj-r26-independent-source-fix-v1',
+            'release_commit':os.environ.get('RELEASE_COMMIT'),
+            'stock_net10_runs':len(glob.glob('stock-net10-run*.log')),
+            'stock_net11_runs':len(glob.glob('stock-net11-run*.log')),
+            'fixed_net11_runs':len(glob.glob('fixed-net11-run*.log')),
+            'revert_net11_runs':len(glob.glob('revert-net11-run*.log')),
+            'runs':rows,
+          }
+          pathlib.Path('INDEPENDENT_RECEIPT.json').write_text(json.dumps(receipt,indent=2,sort_keys=True)+'\n')
+          PY
+          sha256sum * > EVIDENCE_SHA256SUMS.txt
+          cat INDEPENDENT_RECEIPT.json
+
+      - name: Upload independent evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stj-r26-independent-source-fix-evidence
+          path: ${{ runner.temp }}/stj-r26/evidence/
+          if-no-files-found: error
+          retention-days: 7

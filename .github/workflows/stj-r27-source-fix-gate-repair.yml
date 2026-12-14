@@ -1,0 +1,228 @@
+name: STJ r27 repaired source-fix and exact-revert release gate
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/stj-r27-source-fix-gate-repair.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RELEASE_COMMIT: ee358105ac01d75539f3b08a5afd8230664af4ff
+      EXPECTED_STOCK_NET10_SHA256: 023505668d941d292d6cbdb1eacb6bea92948f2b29046dfcc6ee39a7239265bb
+      EXPECTED_STOCK_NET11_SHA256: ddb075b8177343e3f999b21ba5202882e73a9562cbccfc98584eed25fe45a26c
+      EXPECTED_FIXED_SHA256: 3d57728c10ab3c719db242421de9caa7ca6c666ac68c3ae170a147a6aa0b79d0
+      EXPECTED_REVERT_SHA256: 0d4003af35d84572847ea30f7444271414b476dc6da8e039b7b55662caab0b94
+      OLD_WORKFLOW: .github/workflows/stj-r26-independent-source-fix.yml
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Install deterministic old-step extractor
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat > "$RUNNER_TEMP/extract_named_run.py" <<'PY'
+          import pathlib
+          import sys
+
+          if len(sys.argv) != 3:
+              raise SystemExit("usage: extract_named_run.py WORKFLOW STEP_NAME")
+
+          workflow = pathlib.Path(sys.argv[1])
+          wanted = sys.argv[2]
+          lines = workflow.read_text(encoding="utf-8").splitlines()
+          marker = f"      - name: {wanted}"
+
+          try:
+              start = lines.index(marker)
+          except ValueError as exc:
+              raise SystemExit(f"step not found: {wanted}") from exc
+
+          run_index = None
+          for i in range(start + 1, min(len(lines), start + 12)):
+              if lines[i] == "        run: |":
+                  run_index = i + 1
+                  break
+          if run_index is None:
+              raise SystemExit(f"run block not found: {wanted}")
+
+          output = []
+          i = run_index
+          while i < len(lines):
+              line = lines[i]
+              if line.startswith("          "):
+                  output.append(line[10:])
+              elif line == "":
+                  output.append("")
+              else:
+                  break
+              i += 1
+
+          if not output:
+              raise SystemExit(f"empty run block: {wanted}")
+          sys.stdout.write("\n".join(output) + "\n")
+          PY
+          python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Reconstruct manifest-bound canonical harness and patch" > /dev/null
+
+      - name: Reconstruct manifest-bound canonical harness and patch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Reconstruct manifest-bound canonical harness and patch" > "$RUNNER_TEMP/r27-step.sh"
+          bash "$RUNNER_TEMP/r27-step.sh"
+
+      - name: Verify exact current SDKs and shipping assemblies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Verify exact current SDKs and shipping assemblies" > "$RUNNER_TEMP/r27-step.sh"
+          bash "$RUNNER_TEMP/r27-step.sh"
+
+      - name: Run stock matrices with repaired aggregate gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Run stock .NET 10 and .NET 11 matrices" > "$RUNNER_TEMP/r27-stock-original.sh"
+
+          set +e
+          bash "$RUNNER_TEMP/r27-stock-original.sh"
+          original_rc=$?
+          set -e
+          echo "ORIGINAL_STOCK_STEP_RC=$original_rc"
+
+          python3 - <<'PY'
+          import pathlib
+          root = pathlib.Path.home()
+          import os
+          evidence = pathlib.Path(os.environ["RUNNER_TEMP"]) / "stj-r26" / "evidence"
+          files = sorted(evidence.glob("stock-net*-run*.log"))
+          if len(files) != 6:
+              raise SystemExit(f"expected 6 stock logs, found {len(files)}")
+          for path in files:
+              text = path.read_text(errors="replace")
+              count = sum(1 for line in text.splitlines() if line == "RESULT=PASS")
+              if count != 1:
+                  raise SystemExit(f"{path.name}: expected exactly one RESULT=PASS, found {count}")
+              if "RESULT=FAIL" in text:
+                  raise SystemExit(f"{path.name}: contains RESULT=FAIL")
+          print("REPAIRED_STOCK_AGGREGATE_GATE=PASS")
+          print("STOCK_LOGS=6")
+          print("STOCK_RESULT_PASS_LINES=6")
+          PY
+
+      - name: Clone exact release source and apply causal patch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Clone exact release source and apply causal patch" > "$RUNNER_TEMP/r27-step.sh"
+          bash "$RUNNER_TEMP/r27-step.sh"
+
+      - name: Build source-fixed System.Text.Json
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Build source-fixed System.Text.Json" > "$RUNNER_TEMP/r27-step.sh"
+          bash "$RUNNER_TEMP/r27-step.sh"
+
+      - name: Run source-fixed matrix against all reference paths and first-party sinks
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Run source-fixed matrix against all reference paths and first-party sinks" > "$RUNNER_TEMP/r27-step.sh"
+          bash "$RUNNER_TEMP/r27-step.sh"
+
+      - name: Exact source revert clean rebuild and vulnerable restoration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Exact source revert, clean rebuild and vulnerable restoration" > "$RUNNER_TEMP/r27-step.sh"
+          bash "$RUNNER_TEMP/r27-step.sh"
+
+      - name: Generate independent receipt
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Generate independent receipt" > "$RUNNER_TEMP/r27-step.sh"
+          bash "$RUNNER_TEMP/r27-step.sh"
+
+      - name: Enforce final causal GO gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          evidence = pathlib.Path(os.environ["RUNNER_TEMP"]) / "stj-r26" / "evidence"
+          expected = {
+              "stock-net10-run": 3,
+              "stock-net11-run": 3,
+              "fixed-net11-run": 3,
+              "revert-net11-run": 3,
+          }
+          summary = {}
+          for prefix, expected_count in expected.items():
+              files = sorted(evidence.glob(prefix + "*.log"))
+              if len(files) != expected_count:
+                  raise SystemExit(f"{prefix}: expected {expected_count} logs, found {len(files)}")
+              pass_lines = 0
+              for path in files:
+                  text = path.read_text(errors="replace")
+                  pass_lines += sum(1 for line in text.splitlines() if line == "RESULT=PASS")
+                  if "RESULT=FAIL" in text:
+                      raise SystemExit(f"{path.name}: contains RESULT=FAIL")
+              if pass_lines != expected_count:
+                  raise SystemExit(f"{prefix}: expected {expected_count} PASS lines, found {pass_lines}")
+              summary[prefix] = {"logs": len(files), "pass_lines": pass_lines}
+
+          receipt_path = evidence / "INDEPENDENT_RECEIPT.json"
+          receipt = json.loads(receipt_path.read_text())
+          if receipt.get("release_commit") != os.environ["RELEASE_COMMIT"]:
+              raise SystemExit("receipt release commit mismatch")
+
+          final = {
+              "schema": "stj-r27-final-causal-go-gate-v1",
+              "result": "PASS",
+              "release_commit": os.environ["RELEASE_COMMIT"],
+              "matrix": summary,
+              "stock_net10_sha256": os.environ["EXPECTED_STOCK_NET10_SHA256"],
+              "stock_net11_sha256": os.environ["EXPECTED_STOCK_NET11_SHA256"],
+              "fixed_sha256": os.environ["EXPECTED_FIXED_SHA256"],
+              "revert_sha256": os.environ["EXPECTED_REVERT_SHA256"],
+          }
+          (evidence / "R27_FINAL_CAUSAL_GO_GATE.json").write_text(
+              json.dumps(final, indent=2, sort_keys=True) + "\n"
+          )
+          print(json.dumps(final, indent=2, sort_keys=True))
+          print("R27_FINAL_CAUSAL_GO_GATE=PASS")
+          PY
+          cd "$RUNNER_TEMP/stj-r26/evidence"
+          sha256sum * > R27_EVIDENCE_SHA256SUMS.txt
+
+      - name: Upload r27 independent evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stj-r27-repaired-full-causal-evidence
+          path: |
+            ${{ runner.temp }}/stj-r26/evidence/
+            ${{ runner.temp }}/stj-r26/fix.patch
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6

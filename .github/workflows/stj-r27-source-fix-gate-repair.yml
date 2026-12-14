@@ -105,9 +105,9 @@ jobs:
           echo "ORIGINAL_STOCK_STEP_RC=$original_rc"
 
           python3 - <<'PY'
-          import pathlib
-          root = pathlib.Path.home()
           import os
+          import pathlib
+
           evidence = pathlib.Path(os.environ["RUNNER_TEMP"]) / "stj-r26" / "evidence"
           files = sorted(evidence.glob("stock-net*-run*.log"))
           if len(files) != 6:
@@ -136,6 +136,18 @@ jobs:
         run: |
           set -Eeuo pipefail
           python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Build source-fixed System.Text.Json" > "$RUNNER_TEMP/r27-step.sh"
+          python3 - "$RUNNER_TEMP/r27-step.sh" <<'PY'
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          text = path.read_text()
+          old = "./build.sh -projects src/libraries/System.Text.Json/src/System.Text.Json.csproj -c Release"
+          new = "./build.sh -projects \"$PWD/src/libraries/System.Text.Json/src/System.Text.Json.csproj\" -c Release"
+          if text.count(old) != 1:
+              raise SystemExit(f"expected one vulnerable relative build command, found {text.count(old)}")
+          path.write_text(text.replace(old, new))
+          PY
           bash "$RUNNER_TEMP/r27-step.sh"
 
       - name: Run source-fixed matrix against all reference paths and first-party sinks
@@ -150,6 +162,18 @@ jobs:
         run: |
           set -Eeuo pipefail
           python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Exact source revert, clean rebuild and vulnerable restoration" > "$RUNNER_TEMP/r27-step.sh"
+          python3 - "$RUNNER_TEMP/r27-step.sh" <<'PY'
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          text = path.read_text()
+          old = "./build.sh -projects src/libraries/System.Text.Json/src/System.Text.Json.csproj -c Release"
+          new = "./build.sh -projects \"$PWD/src/libraries/System.Text.Json/src/System.Text.Json.csproj\" -c Release"
+          if text.count(old) != 1:
+              raise SystemExit(f"expected one vulnerable relative rebuild command, found {text.count(old)}")
+          path.write_text(text.replace(old, new))
+          PY
           bash "$RUNNER_TEMP/r27-step.sh"
 
       - name: Generate independent receipt
@@ -160,7 +184,7 @@ jobs:
           python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Generate independent receipt" > "$RUNNER_TEMP/r27-step.sh"
           bash "$RUNNER_TEMP/r27-step.sh"
 
-      - name: Enforce final causal GO gate
+      - name: Enforce final semantic and causal GO gate
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -171,25 +195,70 @@ jobs:
 
           evidence = pathlib.Path(os.environ["RUNNER_TEMP"]) / "stj-r26" / "evidence"
           expected = {
-              "stock-net10-run": 3,
-              "stock-net11-run": 3,
-              "fixed-net11-run": 3,
-              "revert-net11-run": 3,
+              "stock-net10-run": (3, "vulnerable", os.environ["EXPECTED_STOCK_NET10_SHA256"]),
+              "stock-net11-run": (3, "vulnerable", os.environ["EXPECTED_STOCK_NET11_SHA256"]),
+              "fixed-net11-run": (3, "source-fixed", os.environ["EXPECTED_FIXED_SHA256"]),
+              "revert-net11-run": (3, "vulnerable", os.environ["EXPECTED_REVERT_SHA256"]),
           }
+
+          def parse_evidence(path: pathlib.Path) -> dict:
+              rows = [line[len("EVIDENCE_JSON="):] for line in path.read_text(errors="replace").splitlines() if line.startswith("EVIDENCE_JSON=")]
+              if len(rows) != 1:
+                  raise SystemExit(f"{path.name}: expected exactly one EVIDENCE_JSON row, found {len(rows)}")
+              return json.loads(rows[0])
+
           summary = {}
-          for prefix, expected_count in expected.items():
+          for prefix, (expected_count, expected_mode, expected_hash) in expected.items():
               files = sorted(evidence.glob(prefix + "*.log"))
               if len(files) != expected_count:
                   raise SystemExit(f"{prefix}: expected {expected_count} logs, found {len(files)}")
-              pass_lines = 0
+
               for path in files:
                   text = path.read_text(errors="replace")
-                  pass_lines += sum(1 for line in text.splitlines() if line == "RESULT=PASS")
-                  if "RESULT=FAIL" in text:
-                      raise SystemExit(f"{path.name}: contains RESULT=FAIL")
-              if pass_lines != expected_count:
-                  raise SystemExit(f"{prefix}: expected {expected_count} PASS lines, found {pass_lines}")
-              summary[prefix] = {"logs": len(files), "pass_lines": pass_lines}
+                  if sum(1 for line in text.splitlines() if line == "RESULT=PASS") != 1 or "RESULT=FAIL" in text:
+                      raise SystemExit(f"{path.name}: invalid PASS/FAIL markers")
+                  row = parse_evidence(path)
+                  if row.get("result") != "PASS" or row.get("mode") != expected_mode:
+                      raise SystemExit(f"{path.name}: result/mode mismatch")
+                  if row.get("systemTextJsonAssemblySha256") != expected_hash:
+                      raise SystemExit(f"{path.name}: assembly hash mismatch")
+
+                  raw = row["rawContractMatrix"]
+                  http = row["httpMatrix"]
+                  for key in ("directSignInRejected", "directPhysicalRejected", "directParameterizedRejected", "directCollectionRejected", "directDictionaryRejected", "sharedSignInSerializationRejected"):
+                      if raw.get(key) is not True:
+                          raise SystemExit(f"{path.name}: {key} must remain true")
+                  for key in ("admittedReferenceAccepted", "nonPolymorphicAssignableReferenceAccepted"):
+                      if raw.get(key) is not True:
+                          raise SystemExit(f"{path.name}: compatibility control {key} failed")
+                  if http["safe"]["adminGranted"] or http["admittedReference"]["adminGranted"] or http["sourceSignInOnly"]["adminGranted"]:
+                      raise SystemExit(f"{path.name}: negative control granted admin")
+                  if http["safe"]["matchesProtectedCanary"] or http["admittedReference"]["matchesProtectedCanary"] or http["sourcePhysicalOnly"]["matchesProtectedCanary"]:
+                      raise SystemExit(f"{path.name}: negative control returned protected canary")
+
+                  vulnerable = expected_mode == "vulnerable"
+                  if vulnerable:
+                      required_false = ("signInReferenceRejected", "physicalReferenceRejected", "parameterizedReferenceRejected", "collectionReferenceRejected", "dictionaryReferenceRejected")
+                      if any(raw.get(key) is not False for key in required_false):
+                          raise SystemExit(f"{path.name}: vulnerable reference lane unexpectedly rejected")
+                      if http["crossContractSignInReference"]["adminGranted"] is not True:
+                          raise SystemExit(f"{path.name}: vulnerable SignInResult did not grant admin")
+                      if http["crossContractSignInReference"]["SetCookiePresent"] is not True:
+                          raise SystemExit(f"{path.name}: vulnerable SignInResult did not issue cookie")
+                      if http["crossContractPhysicalReference"]["matchesProtectedCanary"] is not True:
+                          raise SystemExit(f"{path.name}: vulnerable PhysicalFileResult did not return canary")
+                  else:
+                      required_true = ("signInReferenceRejected", "physicalReferenceRejected", "parameterizedReferenceRejected", "collectionReferenceRejected", "dictionaryReferenceRejected")
+                      if any(raw.get(key) is not True for key in required_true):
+                          raise SystemExit(f"{path.name}: source fix failed a reference path")
+                      if http["crossContractSignInReference"]["adminGranted"] is not False:
+                          raise SystemExit(f"{path.name}: fixed SignInResult still granted admin")
+                      if http["crossContractSignInReference"]["SetCookiePresent"] is not False:
+                          raise SystemExit(f"{path.name}: fixed SignInResult still issued cookie")
+                      if http["crossContractPhysicalReference"]["matchesProtectedCanary"] is not False:
+                          raise SystemExit(f"{path.name}: fixed PhysicalFileResult still returned canary")
+
+              summary[prefix] = {"logs": len(files), "mode": expected_mode, "assemblySha256": expected_hash}
 
           receipt_path = evidence / "INDEPENDENT_RECEIPT.json"
           receipt = json.loads(receipt_path.read_text())
@@ -197,20 +266,23 @@ jobs:
               raise SystemExit("receipt release commit mismatch")
 
           final = {
-              "schema": "stj-r27-final-causal-go-gate-v1",
+              "schema": "stj-r27-final-semantic-causal-go-gate-v2",
               "result": "PASS",
-              "release_commit": os.environ["RELEASE_COMMIT"],
+              "releaseCommit": os.environ["RELEASE_COMMIT"],
               "matrix": summary,
-              "stock_net10_sha256": os.environ["EXPECTED_STOCK_NET10_SHA256"],
-              "stock_net11_sha256": os.environ["EXPECTED_STOCK_NET11_SHA256"],
-              "fixed_sha256": os.environ["EXPECTED_FIXED_SHA256"],
-              "revert_sha256": os.environ["EXPECTED_REVERT_SHA256"],
+              "securityPostconditions": {
+                  "stockNet10UnauthenticatedToAdmin": True,
+                  "stockNet11UnauthenticatedToAdmin": True,
+                  "stockNet10ProtectedCanaryDisclosure": True,
+                  "stockNet11ProtectedCanaryDisclosure": True,
+                  "sourceFixBlocksAllFiveReferencePaths": True,
+                  "sourceFixPreservesCompatibilityControls": True,
+                  "exactRevertRestoresBothFirstPartySinksAndAllReferencePaths": True,
+              },
           }
-          (evidence / "R27_FINAL_CAUSAL_GO_GATE.json").write_text(
-              json.dumps(final, indent=2, sort_keys=True) + "\n"
-          )
+          (evidence / "R27_FINAL_CAUSAL_GO_GATE.json").write_text(json.dumps(final, indent=2, sort_keys=True) + "\n")
           print(json.dumps(final, indent=2, sort_keys=True))
-          print("R27_FINAL_CAUSAL_GO_GATE=PASS")
+          print("R27_FINAL_SEMANTIC_CAUSAL_GO_GATE=PASS")
           PY
           cd "$RUNNER_TEMP/stj-r26/evidence"
           sha256sum * > R27_EVIDENCE_SHA256SUMS.txt

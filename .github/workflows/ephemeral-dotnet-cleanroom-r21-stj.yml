@@ -1,0 +1,162 @@
+name: One-shot encrypted .NET clean-room r21 STJ
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ephemeral-dotnet-cleanroom-r21-stj.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  encrypted-cleanroom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      EXCHANGE_ID: dnx-r21-stj-20261214-e
+      DATA_ID: dnx-r20-stj-20261214-d
+      PAYLOAD_AUTH_SHA256: 2ac6ce9648c584eecf0377127acb2615d41b72eff019695060c14b3788fda838
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Publish one-shot public key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          work="$RUNNER_TEMP/$EXCHANGE_ID"
+          mkdir -p "$work" exchange
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$work/private.pem"
+          openssl pkey -in "$work/private.pem" -pubout -out "exchange/$EXCHANGE_ID-public.pem"
+          sha256sum "exchange/$EXCHANGE_ID-public.pem" > "exchange/$EXCHANGE_ID-public.sha256"
+          git config user.name 'Ephemeral .NET clean-room exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "exchange/$EXCHANGE_ID-public.pem" "exchange/$EXCHANGE_ID-public.sha256"
+          git commit -m "ci: publish ephemeral public key $EXCHANGE_ID"
+          for n in 1 2 3 4 5; do
+            git pull --rebase origin main
+            git push origin HEAD:main && break
+            test "$n" != 5
+            sleep 2
+          done
+          echo "EXCHANGE_WORK=$work" >> "$GITHUB_ENV"
+
+      - name: Receive key and authenticate immutable payload
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          key_path="exchange/$EXCHANGE_ID-payload-key.enc.b64"
+          ok=0
+          for _ in $(seq 1 360); do
+            git fetch --quiet origin main
+            git cat-file -e "origin/main:$key_path" 2>/dev/null && { ok=1; break; }
+            sleep 5
+          done
+          [[ "$ok" == 1 ]] || { echo 'encrypted key timeout'; exit 4; }
+          git show "origin/main:$key_path" > "$EXCHANGE_WORK/payload-key.enc.b64"
+          for name in payload.iv.b64 payload.hmac payload.enc.b64; do
+            git show "origin/main:exchange/$DATA_ID-$name" > "$EXCHANGE_WORK/$name"
+          done
+
+          python3 - <<'PY'
+          import base64, os, pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK'])
+          # The prior transport was byte-compared against the locally authenticated source.
+          # Exactly one character changed at offset 6031. Refuse every other state.
+          s=(p/'payload.enc.b64').read_text()
+          if len(s)!=7705 or s[6031]!='7':
+              raise SystemExit(f'unexpected transport state: len={len(s)} char6031={s[6031:6032]!r}')
+          s=s[:6031]+'5'+s[6032:]
+          (p/'payload.enc.b64.corrected').write_text(s)
+          for src,dst in [('payload-key.enc.b64','key.enc'),('payload.iv.b64','iv.bin'),('payload.enc.b64.corrected','payload.enc')]:
+              text=''.join((p/src).read_text().split())
+              (p/dst).write_bytes(base64.b64decode(text,validate=True))
+          PY
+
+          openssl pkeyutl -decrypt -inkey "$EXCHANGE_WORK/private.pem" -in "$EXCHANGE_WORK/key.enc" -out "$EXCHANGE_WORK/key.bin" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256
+          python3 - <<'PY'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); k=(p/'key.bin').read_bytes(); iv=(p/'iv.bin').read_bytes(); ct=(p/'payload.enc').read_bytes()
+          exp=(p/'payload.hmac').read_text().strip().lower(); got=hmac.new(k[32:],iv+ct,hashlib.sha256).hexdigest()
+          print('payload_cipher_sha256='+hashlib.sha256(ct).hexdigest())
+          if len(k)!=64 or not hmac.compare_digest(exp,got): raise SystemExit('payload authentication failed')
+          (p/'aes.hex').write_text(k[:32].hex()); (p/'iv.hex').write_text(iv.hex())
+          PY
+          openssl enc -d -aes-256-cbc -K "$(cat "$EXCHANGE_WORK/aes.hex")" -iv "$(cat "$EXCHANGE_WORK/iv.hex")" -in "$EXCHANGE_WORK/payload.enc" -out "$EXCHANGE_WORK/payload.tar.gz"
+          mkdir -p "$EXCHANGE_WORK/payload"
+          python3 - <<'PY'
+          import os,pathlib,tarfile
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); dst=p/'payload'; seen=set(); total=0
+          with tarfile.open(p/'payload.tar.gz','r:gz') as a:
+              for m in a.getmembers():
+                  q=pathlib.PurePosixPath(m.name)
+                  if q.is_absolute() or '..' in q.parts or m.name in seen or not (m.isfile() or m.isdir()): raise SystemExit(f'unsafe archive member: {m.name!r}')
+                  seen.add(m.name); total += m.size if m.isfile() else 0
+              if total>20*1024*1024: raise SystemExit('payload too large')
+              a.extractall(dst,filter='data')
+          PY
+          cd "$EXCHANGE_WORK/payload"
+          test "$(sha256sum AUTH_TOKEN.bin | awk '{print $1}')" = "$PAYLOAD_AUTH_SHA256"
+          sha256sum --strict -c PAYLOAD_SHA256SUMS.txt
+          rm -f AUTH_TOKEN.bin
+          chmod 700 run-matrix.sh
+
+      - name: Execute stock-fix-revert matrix
+        shell: bash
+        run: |
+          set +e
+          mkdir -p /tmp/dnx-results
+          "$EXCHANGE_WORK/payload/run-matrix.sh" /tmp/dnx-results > /tmp/dnx-results/payload-run.log 2>&1
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > /tmp/dnx-results/PAYLOAD_EXIT_CODE.txt
+          echo "PAYLOAD_RC=$rc" >> "$GITHUB_ENV"
+
+      - name: Encrypt all evidence
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/encrypted-results" /tmp/dnx-results
+          tar -C /tmp -czf "$EXCHANGE_WORK/results.tar.gz" dnx-results
+          openssl rand 16 > "$EXCHANGE_WORK/results.iv"
+          python3 - <<'PY'
+          import os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); k=(p/'key.bin').read_bytes(); iv=(p/'results.iv').read_bytes()
+          (p/'results-aes.hex').write_text(k[:32].hex()); (p/'results-iv.hex').write_text(iv.hex())
+          PY
+          openssl enc -aes-256-cbc -K "$(cat "$EXCHANGE_WORK/results-aes.hex")" -iv "$(cat "$EXCHANGE_WORK/results-iv.hex")" -in "$EXCHANGE_WORK/results.tar.gz" -out "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-results.enc"
+          base64 -w0 < "$EXCHANGE_WORK/results.iv" > "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-results.iv.b64"; printf '\n' >> "$RUNNER_TEMP/encrypted-results/$EXCHANGE_ID-results.iv.b64"
+          python3 - <<'PY'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); out=pathlib.Path(os.environ['RUNNER_TEMP'])/'encrypted-results'; k=(p/'key.bin').read_bytes(); iv=(p/'results.iv').read_bytes(); ct=(out/(os.environ['EXCHANGE_ID']+'-results.enc')).read_bytes()
+          (out/(os.environ['EXCHANGE_ID']+'-results.hmac')).write_text(hmac.new(k[32:],iv+ct,hashlib.sha256).hexdigest()+'\n')
+          PY
+          (cd "$RUNNER_TEMP/encrypted-results" && sha256sum * > "$EXCHANGE_ID-encrypted.sha256")
+          rm -rf /tmp/dnx-results "$EXCHANGE_WORK"
+
+      - name: Upload ciphertext evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r21-stj-encrypted-results
+          path: ${{ runner.temp }}/encrypted-results/
+          if-no-files-found: error
+          retention-days: 2
+
+      - name: Enforce result
+        if: always()
+        shell: bash
+        run: test "${PAYLOAD_RC:-255}" = 0

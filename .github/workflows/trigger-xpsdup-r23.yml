@@ -19,3 +19,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run ephemeral-windows-xpsdup-r22.yml --repo zerodaybugs/encrypted-ci-runner-20261119 --ref main
+
+# calibrated dispatch r28: process-local heap gate 128 MiB

@@ -1,0 +1,391 @@
+name: STJ r29 net10 release-specific source fix and revert gate
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/stj-r29-net10-release-specific-fix-revert.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SDK: 10.0.405
+      RUNTIME: 10.0.16
+      TFM: net10.0
+      RELEASE_COMMIT: e90aefe1c96f1632dd6892fb72fc179ef60d64a6
+      STOCK_SHA256: 023505668d941d292d6cbdb1eacb6bea92948f2b29046dfcc6ee39a7239265bb
+      V11_PATCH_SHA256: c2d28b339000c7591c49862e25b161af2691b9bb63525df542a8abf3e596c9e2
+      OLD_WORKFLOW: .github/workflows/stj-r26-independent-source-fix.yml
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.405
+
+      - name: Reconstruct manifest-bound harness and v11 patch source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat > "$RUNNER_TEMP/extract_named_run.py" <<'PY'
+          import pathlib
+          import sys
+          workflow = pathlib.Path(sys.argv[1])
+          wanted = sys.argv[2]
+          lines = workflow.read_text(encoding='utf-8').splitlines()
+          marker = f'      - name: {wanted}'
+          start = lines.index(marker)
+          run_index = None
+          for i in range(start + 1, min(len(lines), start + 12)):
+              if lines[i] == '        run: |':
+                  run_index = i + 1
+                  break
+          if run_index is None:
+              raise SystemExit(f'run block not found: {wanted}')
+          output = []
+          i = run_index
+          while i < len(lines):
+              line = lines[i]
+              if line.startswith('          '):
+                  output.append(line[10:])
+              elif line == '':
+                  output.append('')
+              else:
+                  break
+              i += 1
+          if not output:
+              raise SystemExit(f'empty run block: {wanted}')
+          sys.stdout.write('\n'.join(output) + '\n')
+          PY
+          python3 "$RUNNER_TEMP/extract_named_run.py" "$OLD_WORKFLOW" "Reconstruct manifest-bound canonical harness and patch" > "$RUNNER_TEMP/reconstruct.sh"
+          bash "$RUNNER_TEMP/reconstruct.sh"
+          test "$(sha256sum "$RUNNER_TEMP/stj-r26/fix.patch" | awk '{print $1}')" = "$V11_PATCH_SHA256"
+          mv "$RUNNER_TEMP/stj-r26" "$RUNNER_TEMP/stj-r29"
+
+      - name: Verify exact current SDK runtime and shipping assembly
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r29"
+          dotnet --list-sdks | tee "$BASE/evidence/dotnet-list-sdks.txt"
+          dotnet --list-runtimes | tee "$BASE/evidence/dotnet-list-runtimes.txt"
+          DOTNET_ROOT_REAL="$(dirname "$(readlink -f "$(command -v dotnet)")")"
+          echo "DOTNET_ROOT_REAL=$DOTNET_ROOT_REAL" >> "$GITHUB_ENV"
+          SHIPPING_DLL="$DOTNET_ROOT_REAL/shared/Microsoft.NETCore.App/$RUNTIME/System.Text.Json.dll"
+          test -f "$SHIPPING_DLL"
+          echo "$STOCK_SHA256  $SHIPPING_DLL" | sha256sum -c -
+
+      - name: Run stock net10 matrix
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r29"
+          cd "$BASE/harness"
+          printf '{"sdk":{"version":"%s","rollForward":"disable"}}\n' "$SDK" > global.json
+          dotnet restore StjCrossContract.csproj -p:HarnessTargetFramework=$TFM --nologo
+          dotnet build StjCrossContract.csproj -c Release -p:HarnessTargetFramework=$TFM --no-restore --nologo
+          for n in 1 2 3; do
+            HARNESS_SDK="$SDK" dotnet "bin/Release/$TFM/StjCrossContract.dll" \
+              | tee "$BASE/evidence/stock-net10-run${n}.log"
+          done
+          python3 - <<'PY'
+          import json, os, pathlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'stj-r29'/'evidence'
+          files=sorted(root.glob('stock-net10-run*.log'))
+          if len(files)!=3: raise SystemExit(f'stock count={len(files)}')
+          for p in files:
+              lines=p.read_text(errors='replace').splitlines()
+              rows=[json.loads(x[len('EVIDENCE_JSON='):]) for x in lines if x.startswith('EVIDENCE_JSON=')]
+              if lines.count('RESULT=PASS')!=1 or 'RESULT=FAIL' in lines or len(rows)!=1: raise SystemExit(p.name)
+              r=rows[0]
+              if r['mode']!='vulnerable' or r['runtimeVersion']!=os.environ['RUNTIME'] or r['requestedSdk']!=os.environ['SDK'] or r['systemTextJsonAssemblySha256']!=os.environ['STOCK_SHA256']:
+                  raise SystemExit(f'{p.name}: identity mismatch')
+          print('STOCK_NET10_GATE=PASS')
+          PY
+
+      - name: Clone exact v10 source and generate release-specific causal patch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r29"
+          SRC="$BASE/runtime-src"
+          git clone --filter=blob:none --no-checkout https://github.com/dotnet/runtime "$SRC"
+          git -C "$SRC" fetch --depth 1 origin "$RELEASE_COMMIT"
+          git -C "$SRC" checkout --detach FETCH_HEAD
+          test "$(git -C "$SRC" rev-parse HEAD)" = "$RELEASE_COMMIT"
+
+          cat > "$BASE/modified-source-files.txt" <<'EOF'
+          src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Collection/JsonCollectionConverter.cs
+          src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Collection/JsonDictionaryConverter.cs
+          src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Object/ObjectDefaultConverter.cs
+          src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Object/ObjectWithParameterizedConstructorConverter.cs
+          src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonSerializer.Read.HandleMetadata.cs
+          EOF
+          (
+            cd "$SRC"
+            while IFS= read -r path; do sha256sum "$path"; done < "$BASE/modified-source-files.txt"
+          ) > "$BASE/evidence/source-baseline-sha256.txt"
+
+          cd "$SRC"
+          git apply \
+            --include='src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Collection/JsonCollectionConverter.cs' \
+            --include='src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Collection/JsonDictionaryConverter.cs' \
+            --include='src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Object/ObjectDefaultConverter.cs' \
+            --include='src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Object/ObjectWithParameterizedConstructorConverter.cs' \
+            "$BASE/fix.patch"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonSerializer.Read.HandleMetadata.cs')
+          text=p.read_text()
+          old='''        internal static T ResolveReferenceId<T>(ref ReadStack state)
+        {
+            Debug.Assert(!typeof(T).IsValueType);
+            Debug.Assert(state.ReferenceId != null);
+
+            string referenceId = state.ReferenceId;
+            object value = state.ReferenceResolver.ResolveReference(referenceId);
+            state.ReferenceId = null;
+
+            try
+            {
+                return (T)value;
+            }
+            catch (InvalidCastException)
+            {
+                ThrowHelper.ThrowInvalidOperationException_MetadataReferenceOfTypeCannotBeAssignedToType(
+                    referenceId, value.GetType(), typeof(T));
+                return default!;
+            }
+        }
+'''
+          new='''        internal static T ResolveReferenceId<T>(JsonTypeInfo jsonTypeInfo, ref ReadStack state)
+        {
+            Debug.Assert(!typeof(T).IsValueType);
+            Debug.Assert(state.ReferenceId != null);
+
+            string referenceId = state.ReferenceId;
+            object value = state.ReferenceResolver.ResolveReference(referenceId);
+            state.ReferenceId = null;
+
+            T typedValue;
+            try
+            {
+                typedValue = (T)value;
+            }
+            catch (InvalidCastException)
+            {
+                ThrowHelper.ThrowInvalidOperationException_MetadataReferenceOfTypeCannotBeAssignedToType(
+                    referenceId, value.GetType(), typeof(T));
+                return default!;
+            }
+
+            if (jsonTypeInfo.PolymorphicTypeResolver is PolymorphicTypeResolver resolver)
+            {
+                try
+                {
+                    resolver.TryGetDerivedJsonTypeInfo(value.GetType(), out _, out _);
+                }
+                catch (NotSupportedException)
+                {
+                    // A $ref must not bypass the polymorphic contract of its declared target.
+                    // Surface an unsupported resolved runtime type as malformed JSON input.
+                    ThrowHelper.ThrowJsonException_DeserializeUnableToConvertValue(jsonTypeInfo.Type);
+                }
+            }
+
+            return typedValue;
+        }
+'''
+          if text.count(old)!=1:
+              raise SystemExit(f'exact v10 resolver body count={text.count(old)}')
+          p.write_text(text.replace(old,new))
+          PY
+
+          git diff --check
+          git diff --name-only | sort > "$BASE/evidence/source-fixed-files.txt"
+          sort "$BASE/modified-source-files.txt" > "$BASE/modified-source-files.sorted.txt"
+          diff -u "$BASE/modified-source-files.sorted.txt" "$BASE/evidence/source-fixed-files.txt"
+          git diff --binary > "$BASE/evidence/target-contract-reference-validation-v10.patch"
+          test -s "$BASE/evidence/target-contract-reference-validation-v10.patch"
+          git apply -R --check "$BASE/evidence/target-contract-reference-validation-v10.patch"
+          PATCH_SHA256="$(sha256sum "$BASE/evidence/target-contract-reference-validation-v10.patch" | awk '{print $1}')"
+          printf '%s  target-contract-reference-validation-v10.patch\n' "$PATCH_SHA256" | tee "$BASE/evidence/net10-patch.sha256"
+          echo "PATCH_SHA256=$PATCH_SHA256" >> "$GITHUB_ENV"
+          echo "APPLIED_PATCH=$BASE/evidence/target-contract-reference-validation-v10.patch" >> "$GITHUB_ENV"
+
+      - name: Build source-fixed net10 System.Text.Json
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r29"
+          SRC="$BASE/runtime-src"
+          cd "$SRC"
+          ./build.sh -projects "$SRC/src/libraries/System.Text.Json/src/System.Text.Json.csproj" -c Release 2>&1 | tee "$BASE/evidence/source-fixed-build.log"
+          FIXED_DLL="$SRC/artifacts/bin/System.Text.Json/Release/$TFM/System.Text.Json.dll"
+          test -f "$FIXED_DLL"
+          FIXED_SHA256="$(sha256sum "$FIXED_DLL" | awk '{print $1}')"
+          test "$FIXED_SHA256" != "$STOCK_SHA256"
+          printf '%s  System.Text.Json.net10.source-fixed.cleanroom.dll\n' "$FIXED_SHA256" | tee "$BASE/evidence/source-fixed-dll.sha256"
+          echo "FIXED_DLL=$FIXED_DLL" >> "$GITHUB_ENV"
+          echo "FIXED_SHA256=$FIXED_SHA256" >> "$GITHUB_ENV"
+
+      - name: Run source-fixed net10 matrix
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r29"
+          RUNTIME_ROOT="$BASE/runtime-root"
+          mkdir -p "$RUNTIME_ROOT"
+          cp -a "$DOTNET_ROOT_REAL/dotnet" "$DOTNET_ROOT_REAL/host" "$DOTNET_ROOT_REAL/shared" "$RUNTIME_ROOT/"
+          cp "$FIXED_DLL" "$RUNTIME_ROOT/shared/Microsoft.NETCore.App/$RUNTIME/System.Text.Json.dll"
+          test "$(sha256sum "$RUNTIME_ROOT/shared/Microsoft.NETCore.App/$RUNTIME/System.Text.Json.dll" | awk '{print $1}')" = "$FIXED_SHA256"
+          for n in 1 2 3; do
+            DOTNET_ROOT="$RUNTIME_ROOT" EXPECT_FIXED=1 HARNESS_SDK="$SDK" \
+              "$RUNTIME_ROOT/dotnet" "$BASE/harness/bin/Release/$TFM/StjCrossContract.dll" \
+              | tee "$BASE/evidence/fixed-net10-run${n}.log"
+          done
+          echo "RUNTIME_ROOT=$RUNTIME_ROOT" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import json, os, pathlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'stj-r29'/'evidence'
+          files=sorted(root.glob('fixed-net10-run*.log'))
+          if len(files)!=3: raise SystemExit(f'fixed count={len(files)}')
+          for p in files:
+              lines=p.read_text(errors='replace').splitlines()
+              rows=[json.loads(x[len('EVIDENCE_JSON='):]) for x in lines if x.startswith('EVIDENCE_JSON=')]
+              if lines.count('RESULT=PASS')!=1 or 'RESULT=FAIL' in lines or len(rows)!=1: raise SystemExit(p.name)
+              r=rows[0]; raw=r['rawContractMatrix']; http=r['httpMatrix']
+              if r['mode']!='source-fixed' or r['runtimeVersion']!=os.environ['RUNTIME'] or r['requestedSdk']!=os.environ['SDK'] or r['systemTextJsonAssemblySha256']!=os.environ['FIXED_SHA256']:
+                  raise SystemExit(f'{p.name}: fixed identity mismatch')
+              for key in ('signInReferenceRejected','physicalReferenceRejected','parameterizedReferenceRejected','collectionReferenceRejected','dictionaryReferenceRejected'):
+                  if raw.get(key) is not True: raise SystemExit(f'{p.name}: fix failed {key}')
+              if raw.get('admittedReferenceAccepted') is not True or raw.get('nonPolymorphicAssignableReferenceAccepted') is not True:
+                  raise SystemExit(f'{p.name}: compatibility failed')
+              if http['crossContractSignInReference']['SetCookiePresent'] or http['crossContractSignInReference']['adminGranted'] or http['crossContractPhysicalReference']['matchesProtectedCanary']:
+                  raise SystemExit(f'{p.name}: protected consequence remains')
+          print('FIXED_NET10_GATE=PASS')
+          PY
+
+      - name: Exact source revert clean rebuild and vulnerable restoration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r29"
+          SRC="$BASE/runtime-src"
+          cd "$SRC"
+          git apply -R "$APPLIED_PATCH"
+          git diff --check
+          git diff --exit-code
+          while IFS= read -r line; do
+            expected="${line%% *}"
+            path="${line#*  }"
+            actual="$(sha256sum "$path" | awk '{print $1}')"
+            test "$actual" = "$expected"
+          done < "$BASE/evidence/source-baseline-sha256.txt"
+          git status --porcelain --untracked-files=no > "$BASE/evidence/source-clean-after-revert.txt"
+          test ! -s "$BASE/evidence/source-clean-after-revert.txt"
+          rm -rf artifacts/bin/System.Text.Json artifacts/obj/System.Text.Json
+          ./build.sh -projects "$SRC/src/libraries/System.Text.Json/src/System.Text.Json.csproj" -c Release 2>&1 | tee "$BASE/evidence/source-revert-build.log"
+          REVERT_DLL="$SRC/artifacts/bin/System.Text.Json/Release/$TFM/System.Text.Json.dll"
+          test -f "$REVERT_DLL"
+          REVERT_SHA256="$(sha256sum "$REVERT_DLL" | awk '{print $1}')"
+          test "$REVERT_SHA256" != "$FIXED_SHA256"
+          printf '%s  System.Text.Json.net10.exact-source-revert.cleanroom.dll\n' "$REVERT_SHA256" | tee "$BASE/evidence/source-revert-dll.sha256"
+          cp "$REVERT_DLL" "$RUNTIME_ROOT/shared/Microsoft.NETCore.App/$RUNTIME/System.Text.Json.dll"
+          for n in 1 2 3; do
+            DOTNET_ROOT="$RUNTIME_ROOT" HARNESS_SDK="$SDK" \
+              "$RUNTIME_ROOT/dotnet" "$BASE/harness/bin/Release/$TFM/StjCrossContract.dll" \
+              | tee "$BASE/evidence/revert-net10-run${n}.log"
+          done
+          echo "REVERT_SHA256=$REVERT_SHA256" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import json, os, pathlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'stj-r29'/'evidence'
+          files=sorted(root.glob('revert-net10-run*.log'))
+          if len(files)!=3: raise SystemExit(f'revert count={len(files)}')
+          for p in files:
+              lines=p.read_text(errors='replace').splitlines()
+              rows=[json.loads(x[len('EVIDENCE_JSON='):]) for x in lines if x.startswith('EVIDENCE_JSON=')]
+              if lines.count('RESULT=PASS')!=1 or 'RESULT=FAIL' in lines or len(rows)!=1: raise SystemExit(p.name)
+              r=rows[0]; raw=r['rawContractMatrix']; http=r['httpMatrix']
+              if r['mode']!='vulnerable' or r['runtimeVersion']!=os.environ['RUNTIME'] or r['requestedSdk']!=os.environ['SDK'] or r['systemTextJsonAssemblySha256']!=os.environ['REVERT_SHA256']:
+                  raise SystemExit(f'{p.name}: revert identity mismatch')
+              for key in ('signInReferenceRejected','physicalReferenceRejected','parameterizedReferenceRejected','collectionReferenceRejected','dictionaryReferenceRejected'):
+                  if raw.get(key) is not False: raise SystemExit(f'{p.name}: revert failed {key}')
+              if not http['crossContractSignInReference']['SetCookiePresent'] or not http['crossContractSignInReference']['adminGranted'] or not http['crossContractPhysicalReference']['matchesProtectedCanary']:
+                  raise SystemExit(f'{p.name}: revert consequence missing')
+          print('REVERT_NET10_GATE=PASS')
+          PY
+
+      - name: Enforce final net10 causal GO gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r29"
+          cd "$BASE/evidence"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          root=pathlib.Path('.')
+          expected={
+            'stock-net10-run':(3,'vulnerable',os.environ['STOCK_SHA256']),
+            'fixed-net10-run':(3,'source-fixed',os.environ['FIXED_SHA256']),
+            'revert-net10-run':(3,'vulnerable',os.environ['REVERT_SHA256']),
+          }
+          runs=[]
+          for prefix,(count,mode,assembly_hash) in expected.items():
+              files=sorted(root.glob(prefix+'*.log'))
+              if len(files)!=count: raise SystemExit(f'{prefix}: count={len(files)}')
+              for p in files:
+                  lines=p.read_text(errors='replace').splitlines()
+                  rows=[json.loads(x[len('EVIDENCE_JSON='):]) for x in lines if x.startswith('EVIDENCE_JSON=')]
+                  if lines.count('RESULT=PASS')!=1 or len(rows)!=1: raise SystemExit(p.name)
+                  r=rows[0]
+                  if r['result']!='PASS' or r['mode']!=mode or r['systemTextJsonAssemblySha256']!=assembly_hash: raise SystemExit(f'{p.name}: identity')
+                  runs.append({'file':p.name,'mode':mode,'assemblySha256':assembly_hash,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()})
+          if pathlib.Path('source-clean-after-revert.txt').read_text()!='': raise SystemExit('tracked source not clean')
+          final={
+            'schema':'stj-r29-net10-release-specific-causal-go-gate-v1',
+            'result':'PASS',
+            'sdk':os.environ['SDK'],
+            'runtime':os.environ['RUNTIME'],
+            'releaseCommit':os.environ['RELEASE_COMMIT'],
+            'shippingAssemblySha256':os.environ['STOCK_SHA256'],
+            'releaseSpecificPatchSha256':os.environ['PATCH_SHA256'],
+            'fixedBuildSha256':os.environ['FIXED_SHA256'],
+            'revertBuildSha256':os.environ['REVERT_SHA256'],
+            'stockRuns':3,
+            'fixedRuns':3,
+            'revertRuns':3,
+            'sourceFixBlocksAllFiveReferencePaths':True,
+            'sourceFixPreservesCompatibilityControls':True,
+            'exactSourceRevertRestoresAllFivePathsAndBothFirstPartyConsequences':True,
+            'exactSourceBytesRestoredAfterReverseApply':True,
+            'trackedSourceCleanAfterRevert':True,
+            'revertBinaryMatchesShippingBinary':os.environ['REVERT_SHA256']==os.environ['STOCK_SHA256'],
+            'runs':runs,
+          }
+          pathlib.Path('R29_NET10_FINAL_CAUSAL_GO_GATE.json').write_text(json.dumps(final,indent=2,sort_keys=True)+'\n')
+          print(json.dumps(final,indent=2,sort_keys=True))
+          print('R29_NET10_FINAL_CAUSAL_GO_GATE=PASS')
+          PY
+          sha256sum * > R29_EVIDENCE_SHA256SUMS.txt
+
+      - name: Upload net10 independent evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stj-r29-net10-release-specific-source-fix-revert-evidence
+          path: |
+            ${{ runner.temp }}/stj-r29/evidence/
+            ${{ runner.temp }}/stj-r29/modified-source-files.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6

@@ -1,0 +1,4 @@
+key=https://raw.githubusercontent.com/zerodaybugs/encrypted-ci-runner-20261119/main/exchange/xps-signedxml-dupref-20261215-r22-49605133298-2-payload-key.enc.b64
+iv=https://raw.githubusercontent.com/zerodaybugs/encrypted-ci-runner-20261119/main/exchange/xps-signedxml-dupref-20261215-r22-49605133298-2-payload.iv.b64
+cipher=https://raw.githubusercontent.com/zerodaybugs/encrypted-ci-runner-20261119/main/exchange/xps-signedxml-dupref-20261215-r22-49605133298-2-payload.enc.b64
+hmac=https://raw.githubusercontent.com/zerodaybugs/encrypted-ci-runner-20261119/main/exchange/xps-signedxml-dupref-20261215-r22-49605133298-2-payload.hmac

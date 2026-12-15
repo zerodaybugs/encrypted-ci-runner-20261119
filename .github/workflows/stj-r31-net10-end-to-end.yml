@@ -1,0 +1,38 @@
+name: STJ r31 net10 end-to-end causal validation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/stj-r31-net10-end-to-end.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.405
+
+      - name: Run exact stock fix and source-revert matrix
+        shell: bash
+        run: bash ci/stj_r31_net10_run.sh
+
+      - name: Upload independent evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stj-r31-net10-release-specific-source-fix-revert-evidence
+          path: |
+            ${{ runner.temp }}/stj-r31/evidence/
+            ${{ runner.temp }}/stj-r31/modified-source-files.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6

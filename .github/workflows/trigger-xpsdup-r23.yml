@@ -1,0 +1,21 @@
+name: Trigger corrected XPS duplicate-reference matrix r23
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/trigger-xpsdup-r23.yml
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch audited encrypted Windows workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ephemeral-windows-xpsdup-r22.yml --ref main

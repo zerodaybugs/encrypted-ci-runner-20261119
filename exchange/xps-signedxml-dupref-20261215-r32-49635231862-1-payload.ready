@@ -1,0 +1,4 @@
+schema=xpsdup-chunked-v1
+cipher_chunks=5
+cipher_b64_sha256=603c94611c672194ab3a2efa223025dfd4f45841532d8369393ae203a1bb87c8
+cipher_bytes_sha256=950b15247c6d4d3af7cc6215100dbdf084b4cf0e539c9c7b75fd0f615550b3c2

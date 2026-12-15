@@ -1,0 +1,181 @@
+name: STJ r30 net10 release-specific fix and exact revert gate
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/stj-r30-net10-release-specific-fix-revert.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SDK: 10.0.405
+      RUNTIME: 10.0.16
+      TFM: net10.0
+      RELEASE_COMMIT: e90aefe1c96f1632dd6892fb72fc179ef60d64a6
+      STOCK_SHA256: 023505668d941d292d6cbdb1eacb6bea92948f2b29046dfcc6ee39a7239265bb
+      V11_PATCH_SHA256: c2d28b339000c7591c49862e25b161af2691b9bb63525df542a8abf3e596c9e2
+      OLD_WORKFLOW: .github/workflows/stj-r26-independent-source-fix.yml
+      HELPER: ci/stj_r30_net10_helper.py
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.405
+
+      - name: Reconstruct manifest-bound harness and original patch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); w=sys.argv[2]; L=p.read_text().splitlines(); s=L.index("      - name: "+w); r=next(i+1 for i in range(s+1,min(len(L),s+12)) if L[i]=="        run: |"); o=[]; i=r; exec("while i < len(L):\n x=L[i]\n if x.startswith(\"          \"): o.append(x[10:])\n elif x==\"\": o.append(\"\")\n else: break\n i+=1"); print("\\n".join(o))' "$OLD_WORKFLOW" "Reconstruct manifest-bound canonical harness and patch" > "$RUNNER_TEMP/reconstruct.sh"
+          bash "$RUNNER_TEMP/reconstruct.sh"
+          test "$(sha256sum "$RUNNER_TEMP/stj-r26/fix.patch" | awk '{print $1}')" = "$V11_PATCH_SHA256"
+          mv "$RUNNER_TEMP/stj-r26" "$RUNNER_TEMP/stj-r30"
+          cp "$HELPER" "$RUNNER_TEMP/stj-r30/evidence/stj_r30_net10_helper.py"
+          sha256sum "$RUNNER_TEMP/stj-r30/evidence/stj_r30_net10_helper.py" > "$RUNNER_TEMP/stj-r30/evidence/helper.sha256"
+
+      - name: Verify exact current SDK runtime and shipping assembly
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r30"
+          dotnet --list-sdks | tee "$BASE/evidence/dotnet-list-sdks.txt"
+          dotnet --list-runtimes | tee "$BASE/evidence/dotnet-list-runtimes.txt"
+          DOTNET_ROOT_REAL="$(dirname "$(readlink -f "$(command -v dotnet)")")"
+          echo "DOTNET_ROOT_REAL=$DOTNET_ROOT_REAL" >> "$GITHUB_ENV"
+          SHIPPING_DLL="$DOTNET_ROOT_REAL/shared/Microsoft.NETCore.App/$RUNTIME/System.Text.Json.dll"
+          test -f "$SHIPPING_DLL"
+          echo "$STOCK_SHA256  $SHIPPING_DLL" | sha256sum -c -
+
+      - name: Run stock net10 matrix
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r30"
+          cd "$BASE/harness"
+          printf '{"sdk":{"version":"%s","rollForward":"disable"}}\n' "$SDK" > global.json
+          dotnet restore StjCrossContract.csproj -p:HarnessTargetFramework=$TFM --nologo
+          dotnet build StjCrossContract.csproj -c Release -p:HarnessTargetFramework=$TFM --no-restore --nologo
+          for n in 1 2 3; do
+            HARNESS_SDK="$SDK" dotnet "bin/Release/$TFM/StjCrossContract.dll" | tee "$BASE/evidence/stock-net10-run${n}.log"
+          done
+          python3 "$HELPER" verify --evidence-dir "$BASE/evidence" --prefix stock-net10-run --count 3 --mode vulnerable --runtime "$RUNTIME" --sdk "$SDK" --assembly-hash "$STOCK_SHA256"
+
+      - name: Clone exact v10 source and generate release-specific patch
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r30"
+          SRC="$BASE/runtime-src"
+          git clone --filter=blob:none --no-checkout https://github.com/dotnet/runtime "$SRC"
+          git -C "$SRC" fetch --depth 1 origin "$RELEASE_COMMIT"
+          git -C "$SRC" checkout --detach FETCH_HEAD
+          test "$(git -C "$SRC" rev-parse HEAD)" = "$RELEASE_COMMIT"
+          cat > "$BASE/modified-source-files.txt" <<'EOF'
+          src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Collection/JsonCollectionConverter.cs
+          src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Collection/JsonDictionaryConverter.cs
+          src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Object/ObjectDefaultConverter.cs
+          src/libraries/System.Text.Json/src/System/Text/Json/Serialization/Converters/Object/ObjectWithParameterizedConstructorConverter.cs
+          src/libraries/System.Text.Json/src/System/Text/Json/Serialization/JsonSerializer.Read.HandleMetadata.cs
+          EOF
+          (
+            cd "$SRC"
+            while IFS= read -r path; do sha256sum "$path"; done < "$BASE/modified-source-files.txt"
+          ) > "$BASE/evidence/source-baseline-sha256.txt"
+          python3 "$HELPER" transform --source-root "$SRC" --evidence-dir "$BASE/evidence" --old-patch "$BASE/fix.patch" | tee "$BASE/evidence/transform-receipt.json"
+          PATCH_SHA256="$(awk '{print $1}' "$BASE/evidence/net10-patch.sha256")"
+          echo "PATCH_SHA256=$PATCH_SHA256" >> "$GITHUB_ENV"
+          echo "APPLIED_PATCH=$BASE/evidence/target-contract-reference-validation-v10.patch" >> "$GITHUB_ENV"
+
+      - name: Build source-fixed net10 System.Text.Json
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r30"
+          SRC="$BASE/runtime-src"
+          cd "$SRC"
+          ./build.sh -projects "$SRC/src/libraries/System.Text.Json/src/System.Text.Json.csproj" -c Release 2>&1 | tee "$BASE/evidence/source-fixed-build.log"
+          FIXED_DLL="$SRC/artifacts/bin/System.Text.Json/Release/$TFM/System.Text.Json.dll"
+          test -f "$FIXED_DLL"
+          FIXED_SHA256="$(sha256sum "$FIXED_DLL" | awk '{print $1}')"
+          test "$FIXED_SHA256" != "$STOCK_SHA256"
+          printf '%s  System.Text.Json.net10.source-fixed.cleanroom.dll\n' "$FIXED_SHA256" | tee "$BASE/evidence/source-fixed-dll.sha256"
+          echo "FIXED_DLL=$FIXED_DLL" >> "$GITHUB_ENV"
+          echo "FIXED_SHA256=$FIXED_SHA256" >> "$GITHUB_ENV"
+
+      - name: Run source-fixed net10 matrix
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r30"
+          RUNTIME_ROOT="$BASE/runtime-root"
+          mkdir -p "$RUNTIME_ROOT"
+          cp -a "$DOTNET_ROOT_REAL/dotnet" "$DOTNET_ROOT_REAL/host" "$DOTNET_ROOT_REAL/shared" "$RUNTIME_ROOT/"
+          cp "$FIXED_DLL" "$RUNTIME_ROOT/shared/Microsoft.NETCore.App/$RUNTIME/System.Text.Json.dll"
+          test "$(sha256sum "$RUNTIME_ROOT/shared/Microsoft.NETCore.App/$RUNTIME/System.Text.Json.dll" | awk '{print $1}')" = "$FIXED_SHA256"
+          for n in 1 2 3; do
+            DOTNET_ROOT="$RUNTIME_ROOT" EXPECT_FIXED=1 HARNESS_SDK="$SDK" "$RUNTIME_ROOT/dotnet" "$BASE/harness/bin/Release/$TFM/StjCrossContract.dll" | tee "$BASE/evidence/fixed-net10-run${n}.log"
+          done
+          echo "RUNTIME_ROOT=$RUNTIME_ROOT" >> "$GITHUB_ENV"
+          python3 "$HELPER" verify --evidence-dir "$BASE/evidence" --prefix fixed-net10-run --count 3 --mode source-fixed --runtime "$RUNTIME" --sdk "$SDK" --assembly-hash "$FIXED_SHA256"
+
+      - name: Exact source revert clean rebuild and vulnerable restoration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r30"
+          SRC="$BASE/runtime-src"
+          cd "$SRC"
+          git apply -R "$APPLIED_PATCH"
+          git diff --check
+          git diff --exit-code
+          while IFS= read -r line; do
+            expected="${line%% *}"
+            path="${line#*  }"
+            actual="$(sha256sum "$path" | awk '{print $1}')"
+            test "$actual" = "$expected"
+          done < "$BASE/evidence/source-baseline-sha256.txt"
+          git status --porcelain --untracked-files=no > "$BASE/evidence/source-clean-after-revert.txt"
+          test ! -s "$BASE/evidence/source-clean-after-revert.txt"
+          rm -rf artifacts/bin/System.Text.Json artifacts/obj/System.Text.Json
+          ./build.sh -projects "$SRC/src/libraries/System.Text.Json/src/System.Text.Json.csproj" -c Release 2>&1 | tee "$BASE/evidence/source-revert-build.log"
+          REVERT_DLL="$SRC/artifacts/bin/System.Text.Json/Release/$TFM/System.Text.Json.dll"
+          test -f "$REVERT_DLL"
+          REVERT_SHA256="$(sha256sum "$REVERT_DLL" | awk '{print $1}')"
+          test "$REVERT_SHA256" != "$FIXED_SHA256"
+          printf '%s  System.Text.Json.net10.exact-source-revert.cleanroom.dll\n' "$REVERT_SHA256" | tee "$BASE/evidence/source-revert-dll.sha256"
+          cp "$REVERT_DLL" "$RUNTIME_ROOT/shared/Microsoft.NETCore.App/$RUNTIME/System.Text.Json.dll"
+          for n in 1 2 3; do
+            DOTNET_ROOT="$RUNTIME_ROOT" HARNESS_SDK="$SDK" "$RUNTIME_ROOT/dotnet" "$BASE/harness/bin/Release/$TFM/StjCrossContract.dll" | tee "$BASE/evidence/revert-net10-run${n}.log"
+          done
+          echo "REVERT_SHA256=$REVERT_SHA256" >> "$GITHUB_ENV"
+          python3 "$HELPER" verify --evidence-dir "$BASE/evidence" --prefix revert-net10-run --count 3 --mode vulnerable --runtime "$RUNTIME" --sdk "$SDK" --assembly-hash "$REVERT_SHA256"
+
+      - name: Enforce final net10 causal GO gate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE="$RUNNER_TEMP/stj-r30"
+          python3 "$HELPER" final --evidence-dir "$BASE/evidence" --sdk "$SDK" --runtime "$RUNTIME" --release-commit "$RELEASE_COMMIT" --stock-hash "$STOCK_SHA256" --patch-hash "$PATCH_SHA256" --fixed-hash "$FIXED_SHA256" --revert-hash "$REVERT_SHA256"
+          cd "$BASE/evidence"
+          sha256sum * > R30_EVIDENCE_SHA256SUMS.txt
+
+      - name: Upload net10 independent evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stj-r30-net10-release-specific-source-fix-revert-evidence
+          path: |
+            ${{ runner.temp }}/stj-r30/evidence/
+            ${{ runner.temp }}/stj-r30/modified-source-files.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6

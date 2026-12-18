@@ -1,0 +1,209 @@
+name: One-shot encrypted Windows WinHttpHandler credential-boundary clean-room r2
+# trigger: 3
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ephemeral-windows-winhttp-proxy-boundary-r2.yml
+
+permissions:
+  contents: write
+
+jobs:
+  encrypted-cleanroom:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      EXCHANGE_BASE: winhttp-proxy-boundary-20261218-r2
+      PAYLOAD_AUTH_SHA256: 8cf73447f6eeab3da0364e85bcb704c6394e5d69e7413c178de7f8de9b31f677
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Select run-unique exchange
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $id = "$env:EXCHANGE_BASE-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          "EXCHANGE_ID=$id" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          $work = Join-Path $env:RUNNER_TEMP $id
+          New-Item -ItemType Directory -Force $work, (Join-Path $PWD 'exchange') | Out-Null
+          "EXCHANGE_WORK=$work" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Publish one-shot public key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name 'Ephemeral Windows clean-room exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git pull --rebase origin main
+          $rsa = [Security.Cryptography.RSA]::Create(3072)
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'private.pk8'), $rsa.ExportPkcs8PrivateKey())
+          $b64 = [Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo(), [Base64FormattingOptions]::InsertLineBreaks)
+          $pem = "-----BEGIN PUBLIC KEY-----`n$b64`n-----END PUBLIC KEY-----`n"
+          $pub = Join-Path $PWD ("exchange\" + $env:EXCHANGE_ID + '-public.pem')
+          $sha = Join-Path $PWD ("exchange\" + $env:EXCHANGE_ID + '-public.sha256')
+          [IO.File]::WriteAllText($pub, $pem, [Text.UTF8Encoding]::new($false))
+          ((Get-FileHash $pub -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($pub) + "`n") | Set-Content -Encoding ascii $sha
+          git add $pub $sha
+          git commit -m "ci: publish ephemeral WinHTTP boundary public key $env:EXCHANGE_ID"
+          git push origin HEAD:main
+
+      - name: Wait for and decrypt authenticated payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $prefix = 'exchange/' + $env:EXCHANGE_ID
+          $files = @("$prefix-payload-key.enc.b64", "$prefix-payload.iv.b64", "$prefix-payload.enc.b64", "$prefix-payload.hmac")
+          $found = $false
+          for ($i = 0; $i -lt 420; $i++) {
+            git fetch --quiet origin main
+            $found = $true
+            foreach ($file in $files) {
+              git cat-file -e "origin/main:$file" 2>$null
+              if ($LASTEXITCODE -ne 0) { $found = $false; break }
+            }
+            if ($found) { break }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $found) { throw 'Encrypted payload was not supplied in time.' }
+          foreach ($file in $files) {
+            $name = [IO.Path]::GetFileName($file).Substring(($env:EXCHANGE_ID + '-').Length)
+            $text = (git show "origin/main:$file") -join "`n"
+            [IO.File]::WriteAllText((Join-Path $env:EXCHANGE_WORK $name), $text.Trim() + "`n", [Text.UTF8Encoding]::new($false))
+          }
+
+          [byte[]]$wrapped = [Convert]::FromBase64String(([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload-key.enc.b64'))).Trim())
+          [byte[]]$private = [IO.File]::ReadAllBytes((Join-Path $env:EXCHANGE_WORK 'private.pk8'))
+          $rsa = [Security.Cryptography.RSA]::Create(); $read = 0
+          $rsa.ImportPkcs8PrivateKey($private, [ref]$read)
+          [byte[]]$master = $rsa.Decrypt($wrapped, [Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+          if ($master.Length -ne 64) { throw 'Invalid master key.' }
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'master-key.bin'), $master)
+
+          [byte[]]$iv = [Convert]::FromBase64String(([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload.iv.b64'))).Trim())
+          [byte[]]$cipher = [Convert]::FromBase64String(([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload.enc.b64'))).Trim())
+          [byte[]]$expected = [Convert]::FromHexString(([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload.hmac'))).Trim())
+          if ($iv.Length -ne 16 -or $expected.Length -ne 32 -or $cipher.Length -gt 20971520) { throw 'Invalid payload envelope.' }
+          $h = [Security.Cryptography.HMACSHA256]::new([byte[]]$master[32..63])
+          [byte[]]$actual = $h.ComputeHash([byte[]]($iv + $cipher))
+          if (-not [Security.Cryptography.CryptographicOperations]::FixedTimeEquals($actual, $expected)) { throw 'Invalid payload HMAC.' }
+          $aes = [Security.Cryptography.Aes]::Create(); $aes.Mode = 'CBC'; $aes.Padding = 'PKCS7'
+          $aes.Key = [byte[]]$master[0..31]; $aes.IV = $iv
+          [byte[]]$plain = $aes.CreateDecryptor().TransformFinalBlock($cipher, 0, $cipher.Length)
+          if ($plain.Length -gt 10485760) { throw 'Payload too large.' }
+          $zip = Join-Path $env:EXCHANGE_WORK 'payload.zip'; [IO.File]::WriteAllBytes($zip, $plain)
+          $dir = Join-Path $env:EXCHANGE_WORK 'payload'; New-Item -ItemType Directory -Force $dir | Out-Null
+
+          $extractor = Join-Path $env:EXCHANGE_WORK 'extract.py'
+          @'
+          import hashlib, os, pathlib, stat, sys, zipfile
+          zpath, root, expected_auth = sys.argv[1:4]
+          rootp = pathlib.Path(root).resolve()
+          with zipfile.ZipFile(zpath) as z:
+              if len(z.infolist()) > 500: raise SystemExit('too many entries')
+              total = 0; seen = set()
+              for info in z.infolist():
+                  total += info.file_size
+                  if info.file_size > 10*1024*1024 or total > 50*1024*1024: raise SystemExit('payload too large')
+                  name = info.filename.replace('\\','/')
+                  parts = [p for p in name.split('/') if p]
+                  if not parts or name.startswith('/') or ':' in name or any(p in ('.','..') for p in parts): raise SystemExit('unsafe path')
+                  key = '/'.join(parts).lower()
+                  if key in seen: raise SystemExit('duplicate path')
+                  seen.add(key)
+                  if stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK: raise SystemExit('symlink')
+                  out = (rootp / pathlib.Path(*parts)).resolve()
+                  if rootp not in out.parents and out != rootp: raise SystemExit('escape')
+                  if name.endswith('/'):
+                      out.mkdir(parents=True, exist_ok=True)
+                  else:
+                      out.parent.mkdir(parents=True, exist_ok=True)
+                      with z.open(info) as src, open(out,'wb') as dst: dst.write(src.read())
+          manifest = rootp/'PAYLOAD_SHA256SUMS.txt'
+          rows = {}
+          for line in manifest.read_text('utf-8').splitlines():
+              if not line: continue
+              digest, rel = line.split('  ',1); rel = rel.replace('\\','/')
+              if len(digest)!=64 or rel in rows or rel=='PAYLOAD_SHA256SUMS.txt': raise SystemExit('bad manifest')
+              rows[rel]=digest.lower()
+          actual = []
+          for p in rootp.rglob('*'):
+              if p.is_file() and p != manifest:
+                  rel = p.relative_to(rootp).as_posix(); actual.append(rel)
+                  if rel not in rows or hashlib.sha256(p.read_bytes()).hexdigest()!=rows[rel]: raise SystemExit('hash mismatch')
+          if set(actual)!=set(rows): raise SystemExit('manifest coverage mismatch')
+          auth = rootp/'AUTH_TOKEN.bin'
+          if len(auth.read_bytes())!=32 or hashlib.sha256(auth.read_bytes()).hexdigest()!=expected_auth: raise SystemExit('auth mismatch')
+          auth.unlink()
+          print('PAYLOAD_VERIFIER=PASS')
+          '@ | Set-Content -LiteralPath $extractor -Encoding utf8
+          python $extractor $zip $dir $env:PAYLOAD_AUTH_SHA256
+          if ($LASTEXITCODE -ne 0) { throw 'Payload verifier failed.' }
+
+      - name: Install exact current .NET SDKs
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Execute plaintext only inside runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $githubEnv = $env:GITHUB_ENV
+          Remove-Item -LiteralPath (Join-Path $PWD '.git') -Recurse -Force
+          $results = Join-Path $env:RUNNER_TEMP 'plain-results'; New-Item -ItemType Directory -Force $results | Out-Null
+          $psi = [Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = (Get-Command pwsh).Source; $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+          $psi.WorkingDirectory = Join-Path $env:EXCHANGE_WORK 'payload'
+          foreach ($a in @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $psi.WorkingDirectory 'run-matrix.ps1'),'-ResultsDir',$results)) { $psi.ArgumentList.Add($a) }
+          $allowed = @('PATH','SystemRoot','WINDIR','TEMP','TMP','HOME','USERPROFILE','ProgramFiles','ProgramFiles(x86)','ProgramW6432','CommonProgramFiles','CommonProgramFiles(x86)','LOCALAPPDATA','APPDATA','NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','PATHEXT','ComSpec','DOTNET_ROOT','DOTNET_ROOT_X64','NUGET_PACKAGES')
+          $saved=@{}; foreach($n in $allowed){$v=[Environment]::GetEnvironmentVariable($n);if($null-ne$v){$saved[$n]=$v}}
+          $psi.Environment.Clear(); foreach($e in $saved.GetEnumerator()){$psi.Environment[$e.Key]=$e.Value}; $psi.Environment['CI']='true'
+          $p=[Diagnostics.Process]::new();$p.StartInfo=$psi;if(-not$p.Start()){throw 'Payload process could not start.'}
+          $out=$p.StandardOutput.ReadToEndAsync();$err=$p.StandardError.ReadToEndAsync();$p.WaitForExit();$out.Wait();$err.Wait()
+          [IO.File]::WriteAllText((Join-Path $results 'payload-run.stdout.txt'),$out.Result,[Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText((Join-Path $results 'payload-run.stderr.txt'),$err.Result,[Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText((Join-Path $results 'PAYLOAD_EXIT_CODE.txt'),"$($p.ExitCode)`n",[Text.UTF8Encoding]::new($false))
+          "PAYLOAD_RC=$($p.ExitCode)" | Out-File $githubEnv -Encoding utf8 -Append
+
+      - name: Encrypt all evidence
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $plain = Join-Path $env:RUNNER_TEMP 'plain-results'; $encdir = Join-Path $env:RUNNER_TEMP 'encrypted-results'
+          New-Item -ItemType Directory -Force $plain,$encdir | Out-Null
+          $zip = Join-Path $env:EXCHANGE_WORK 'results.zip'; Compress-Archive -Path (Join-Path $plain '*') -DestinationPath $zip -Force
+          [byte[]]$master=[IO.File]::ReadAllBytes((Join-Path $env:EXCHANGE_WORK 'master-key.bin'))
+          function K([string]$s){$h=[Security.Cryptography.HMACSHA256]::new($master);return [byte[]]$h.ComputeHash([Text.Encoding]::UTF8.GetBytes($s))}
+          [byte[]]$key=K 'winhttp-proxy-boundary-output-encryption-r2';[byte[]]$mackey=K 'winhttp-proxy-boundary-output-authentication-r2'
+          [byte[]]$iv=[byte[]]::new(16);[Security.Cryptography.RandomNumberGenerator]::Fill($iv)
+          [byte[]]$bytes=[IO.File]::ReadAllBytes($zip);$aes=[Security.Cryptography.Aes]::Create();$aes.Mode='CBC';$aes.Padding='PKCS7';$aes.Key=$key;$aes.IV=$iv
+          [byte[]]$cipher=$aes.CreateEncryptor().TransformFinalBlock($bytes,0,$bytes.Length)
+          $base=Join-Path $encdir $env:EXCHANGE_ID
+          [IO.File]::WriteAllBytes($base+'-results.enc',$cipher)
+          [IO.File]::WriteAllText($base+'-results.iv.b64',[Convert]::ToBase64String($iv)+"`n",[Text.UTF8Encoding]::new($false))
+          $h=[Security.Cryptography.HMACSHA256]::new($mackey);$mac=$h.ComputeHash([byte[]]($iv+$cipher))
+          [IO.File]::WriteAllText($base+'-results.hmac',[Convert]::ToHexString($mac).ToLowerInvariant()+"`n",[Text.UTF8Encoding]::new($false))
+          Remove-Item -Recurse -Force $plain,$env:EXCHANGE_WORK -ErrorAction SilentlyContinue
+
+      - name: Upload ciphertext only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: winhttp-proxy-boundary-encrypted-results-r2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/encrypted-results/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce result
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:PAYLOAD_RC -ne '0') { throw 'Payload validation failed.' }

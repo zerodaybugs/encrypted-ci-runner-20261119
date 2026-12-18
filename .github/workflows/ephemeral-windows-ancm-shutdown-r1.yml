@@ -1,5 +1,5 @@
 name: One-shot encrypted Windows ANCM WebSocket shutdown accounting clean-room r1
-# trigger: 2
+# trigger: 3
 
 on:
   push:
@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 45
     env:
       EXCHANGE_BASE: ancm-websocket-shutdown-20261218-r1
-      PAYLOAD_AUTH_SHA256: 7cc12ce675e02d42cfdb7406d24ce795d9245286a62805145a89b23d629a88d8
+      PAYLOAD_AUTH_SHA256: ac620f217b07d333721dabb16ce598abe8997d95fc468872ea1b09555a8629da
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

@@ -1,3 +1,4 @@
+# trigger: msquic-0rtt-1
 name: Encrypted Windows MsQuic 0-RTT clean-room r1
 
 on:

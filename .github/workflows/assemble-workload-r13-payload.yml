@@ -29,8 +29,10 @@ jobs:
           cat "$prefix.part00" "$prefix.part01" "$prefix.part02" "$prefix.part03" > "$prefix"
           wc -c "$prefix"
           sha256sum "$prefix"
-          test "$(wc -c < "$prefix")" = '13505'
-          test "$(sha256sum "$prefix" | awk '{print $1}')" = 'aaca6ad4c6eba9d1c13ceceb17cb96ab0cf22dab0a1427f168fb98cae02f1cc0'
+          test "$(wc -c < "$prefix")" = '13504'
+          test "$(sha256sum "$prefix" | awk '{print $1}')" = 'a4b6a327db97efceb91c40533757bec066f716cb4123522072771e96e3933f3f'
+          base64 -d < "$prefix" > /tmp/payload.enc
+          test "$(sha256sum /tmp/payload.enc | awk '{print $1}')" = '8d3f0b7217fba0478f77f6d990b3ce60a67d9c641cf558ce6887c74421501b68'
           git config user.name 'Ephemeral payload assembler'
           git config user.email '80965714+zerodaybugs@users.noreply.github.com'
           git add "$prefix"

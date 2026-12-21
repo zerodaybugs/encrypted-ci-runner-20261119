@@ -1,4 +1,4 @@
-name: One-shot encrypted Windows workload advertising clean-room r5
+name: One-shot encrypted Windows workload advertising clean-room r6
 
 on:
   push:
@@ -15,8 +15,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     env:
-      EXCHANGE_ID: workload-ad-msi-20261221-r5
-      PAYLOAD_AUTH_SHA256: 07dd73d2e216866ec153794170996028922d5e339a7beb52a7651c59afb86615
+      EXCHANGE_ID: workload-ad-msi-20261221-r6
+      PAYLOAD_AUTH_SHA256: 167519d5cd55a97f5c3632fc91cf98ce6d8f1a6f49ee20301e24369786b01532
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -139,7 +139,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: workload-windows-encrypted-results-r5
+          name: workload-windows-encrypted-results-r6
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1

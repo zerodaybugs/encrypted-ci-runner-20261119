@@ -1,3 +1,4 @@
+# validation-trigger: rdp-preflight-attempt9
 name: One-shot encrypted Windows current-GA clean-room r14
 
 on:

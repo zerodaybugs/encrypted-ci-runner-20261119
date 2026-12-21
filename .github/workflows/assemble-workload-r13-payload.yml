@@ -1,0 +1,37 @@
+name: Assemble encrypted workload r13 payload
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - exchange/workload-ad-msi-20261221-r13-payload.enc.complete
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Assemble and verify
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          prefix='exchange/workload-ad-msi-20261221-r13-payload.enc.b64'
+          cat "$prefix.part00" "$prefix.part01" "$prefix.part02" "$prefix.part03" > "$prefix"
+          test "$(wc -c < "$prefix")" = '13505'
+          test "$(sha256sum "$prefix" | awk '{print $1}')" = '6382a8d073aa9913182e218d051f985749ad265824479f2f827ba714f92c1934'
+          git config user.name 'Ephemeral payload assembler'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "$prefix"
+          git commit -m 'ci: assemble encrypted workload r13 payload'
+          for n in 1 2 3 4 5; do
+            git pull --rebase origin main
+            git push origin HEAD:main && break
+            test "$n" != 5
+            sleep 2
+          done

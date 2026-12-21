@@ -22,7 +22,13 @@ jobs:
         run: |
           set -Eeuo pipefail
           prefix='exchange/workload-ad-msi-20261221-r13-payload.enc.b64'
+          for part in "$prefix.part00" "$prefix.part01" "$prefix.part02" "$prefix.part03"; do
+            wc -c "$part"
+            sha256sum "$part"
+          done
           cat "$prefix.part00" "$prefix.part01" "$prefix.part02" "$prefix.part03" > "$prefix"
+          wc -c "$prefix"
+          sha256sum "$prefix"
           test "$(wc -c < "$prefix")" = '13505'
           test "$(sha256sum "$prefix" | awk '{print $1}')" = 'aaca6ad4c6eba9d1c13ceceb17cb96ab0cf22dab0a1427f168fb98cae02f1cc0'
           git config user.name 'Ephemeral payload assembler'

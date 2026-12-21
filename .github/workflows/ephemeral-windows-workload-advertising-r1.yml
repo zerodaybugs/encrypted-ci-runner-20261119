@@ -1,0 +1,151 @@
+name: One-shot encrypted Windows workload advertising clean-room r1
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ephemeral-windows-workload-advertising-r1.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  encrypted-windows-cleanroom:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      EXCHANGE_ID: workload-ad-msi-20261221-r1
+      PAYLOAD_AUTH_SHA256: a80fc6ea20b876e9ec40ea2d98f1fabb86fba3bb4019753921c5d0ebc0b76353
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+
+      - name: Publish one-shot public key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          temp="$(cygpath -u "$RUNNER_TEMP")"
+          work="$temp/$EXCHANGE_ID"
+          mkdir -p "$work" exchange
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$work/private.pem"
+          openssl pkey -in "$work/private.pem" -pubout -out "exchange/$EXCHANGE_ID-public.pem"
+          sha256sum "exchange/$EXCHANGE_ID-public.pem" > "exchange/$EXCHANGE_ID-public.sha256"
+          git config user.name 'Ephemeral Windows clean-room exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "exchange/$EXCHANGE_ID-public.pem" "exchange/$EXCHANGE_ID-public.sha256"
+          git commit -m "ci: publish ephemeral public key $EXCHANGE_ID"
+          for n in 1 2 3 4 5; do
+            git pull --rebase origin main
+            git push origin HEAD:main && break
+            test "$n" != 5
+            sleep 2
+          done
+          printf 'EXCHANGE_WORK=%s\n' "$(cygpath -w "$work")" >> "$GITHUB_ENV"
+
+      - name: Receive and verify encrypted payload
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          work="$(cygpath -u "$EXCHANGE_WORK")"
+          prefix="exchange/$EXCHANGE_ID"
+          names=(payload-key.enc.b64 payload.iv.b64 payload.hmac payload.enc.b64)
+          ok=0
+          for _ in $(seq 1 360); do
+            git fetch --quiet origin main
+            ok=1
+            for name in "${names[@]}"; do git cat-file -e "origin/main:$prefix-$name" 2>/dev/null || ok=0; done
+            [[ "$ok" == 1 ]] && break
+            sleep 5
+          done
+          [[ "$ok" == 1 ]] || { echo 'encrypted payload timeout'; exit 4; }
+          for name in "${names[@]}"; do git show "origin/main:$prefix-$name" > "$work/$name"; done
+          base64 -d < "$work/payload-key.enc.b64" > "$work/key.enc"
+          openssl pkeyutl -decrypt -inkey "$work/private.pem" -in "$work/key.enc" -out "$work/key.bin" \
+            -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256
+          base64 -d < "$work/payload.iv.b64" > "$work/iv.bin"
+          base64 -d < "$work/payload.enc.b64" > "$work/payload.enc"
+          python3 - <<'PYCODE'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); k=(p/'key.bin').read_bytes(); iv=(p/'iv.bin').read_bytes(); ct=(p/'payload.enc').read_bytes()
+          exp=(p/'payload.hmac').read_text().strip().lower(); got=hmac.new(k[32:],iv+ct,hashlib.sha256).hexdigest()
+          if len(k)!=64 or not hmac.compare_digest(exp,got): raise SystemExit('payload authentication failed')
+          (p/'aes.hex').write_text(k[:32].hex()); (p/'iv.hex').write_text(iv.hex())
+          PYCODE
+          openssl enc -d -aes-256-cbc -K "$(cat "$work/aes.hex")" -iv "$(cat "$work/iv.hex")" \
+            -in "$work/payload.enc" -out "$work/payload.tar.gz"
+          mkdir -p "$work/payload"
+          python3 - <<'PYCODE'
+          import os,pathlib,tarfile
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); dst=p/'payload'; seen=set(); total=0
+          with tarfile.open(p/'payload.tar.gz','r:gz') as a:
+            for m in a.getmembers():
+              q=pathlib.PurePosixPath(m.name)
+              if q.is_absolute() or '..' in q.parts or m.name in seen or not (m.isfile() or m.isdir()): raise SystemExit(f'unsafe archive member: {m.name!r}')
+              seen.add(m.name); total += m.size if m.isfile() else 0
+            if total>10*1024*1024: raise SystemExit('payload too large')
+            a.extractall(dst,filter='data')
+          PYCODE
+          cd "$work/payload"
+          test "$(sha256sum AUTH_TOKEN.bin | awk '{print $1}')" = "$PAYLOAD_AUTH_SHA256"
+          sha256sum --strict -c PAYLOAD_SHA256SUMS.txt
+          rm -f AUTH_TOKEN.bin
+
+      - name: Execute bounded local synthetic matrix
+        shell: pwsh
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'workload-results'
+          New-Item -ItemType Directory -Force -Path $results | Out-Null
+          $log = Join-Path $results 'payload-run.log'
+          & pwsh -NoLogo -NoProfile -File (Join-Path $env:EXCHANGE_WORK 'payload/run-matrix.ps1') -ResultsPath $results *> $log
+          $code = $LASTEXITCODE
+          Get-Content $log
+          [IO.File]::WriteAllText((Join-Path $results 'PAYLOAD_EXIT_CODE.txt'), "$code`n", [Text.Encoding]::ASCII)
+          "PAYLOAD_RC=$code" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Encrypt all evidence
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          temp="$(cygpath -u "$RUNNER_TEMP")"
+          work="$(cygpath -u "$EXCHANGE_WORK")"
+          results="$temp/workload-results"
+          out="$temp/encrypted-results"
+          mkdir -p "$results" "$out"
+          tar -C "$temp" -czf "$work/results.tar.gz" workload-results
+          openssl rand 16 > "$work/results.iv"
+          python3 - <<'PYCODE'
+          import os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); k=(p/'key.bin').read_bytes(); iv=(p/'results.iv').read_bytes()
+          (p/'results-aes.hex').write_text(k[:32].hex()); (p/'results-iv.hex').write_text(iv.hex())
+          PYCODE
+          openssl enc -aes-256-cbc -K "$(cat "$work/results-aes.hex")" -iv "$(cat "$work/results-iv.hex")" \
+            -in "$work/results.tar.gz" -out "$out/$EXCHANGE_ID-results.enc"
+          base64 -w0 < "$work/results.iv" > "$out/$EXCHANGE_ID-results.iv.b64"; printf '\n' >> "$out/$EXCHANGE_ID-results.iv.b64"
+          python3 - <<'PYCODE'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); out=pathlib.Path(os.environ['RUNNER_TEMP'])/'encrypted-results'; k=(p/'key.bin').read_bytes(); iv=(p/'results.iv').read_bytes(); ct=(out/(os.environ['EXCHANGE_ID']+'-results.enc')).read_bytes()
+          (out/(os.environ['EXCHANGE_ID']+'-results.hmac')).write_text(hmac.new(k[32:],iv+ct,hashlib.sha256).hexdigest()+'\n')
+          PYCODE
+          (cd "$out" && sha256sum * > "$EXCHANGE_ID-encrypted.sha256")
+          rm -rf "$results" "$work"
+
+      - name: Upload ciphertext evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: workload-windows-encrypted-results
+          path: ${{ runner.temp }}/encrypted-results/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce matrix result
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:PAYLOAD_RC -ne '0') { exit 1 }

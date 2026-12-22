@@ -1,0 +1,21 @@
+name: Dispatch corrected r20b IPv4 retry
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/dispatch-r20b-ipv4-retry.yml
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch encrypted Windows clean-room r20b
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ephemeral-dotnet-windows-r20b.yml --ref main --repo "${{ github.repository }}"

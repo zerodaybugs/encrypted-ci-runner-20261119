@@ -1,4 +1,4 @@
-name: One-shot encrypted Windows SDK clean-room r12
+name: One-shot encrypted Windows SDK clean-room r13
 
 on:
   push:
@@ -15,8 +15,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      EXCHANGE_ID: workload-ad-msi-20261222-r12
-      PAYLOAD_AUTH_SHA256: e91fa1a2e341f3ec05d1efee8c7eab9faf6afe430e42c9293bdbe70b4c1a7c12
+      EXCHANGE_ID: workload-ad-msi-20261222-r13
+      PAYLOAD_AUTH_SHA256: 7eece41b069d512457f18e6ab34e658d03ac4c98336b648b886e542434725a49
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -139,7 +139,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: workload-windows-encrypted-results-r12
+          name: workload-windows-encrypted-results-r13
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1

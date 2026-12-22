@@ -1,0 +1,8 @@
+{
+  "schema": "zdb.encrypted-payload.v1",
+  "payload_zip_sha256": "8264ef82906a431e4aef0ac311883e6f262d98fa4a71f51341e955d4340683a1",
+  "ciphertext_sha256": "533b4d4cae497b3e344b10d3ce49f2fe83e567500898a49f595868c8d71d6dbf",
+  "chunks": [
+    "payload.enc.b64.00"
+  ]
+}

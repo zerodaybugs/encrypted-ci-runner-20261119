@@ -1,0 +1,98 @@
+name: recover-smtp-cbt-r1
+
+on:
+  push:
+    branches:
+      - smtp-cbt-recovery-20261222-r1
+
+permissions:
+  contents: read
+
+jobs:
+  recover-owned-synthetic-results:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Recover authenticated plaintext result package
+        shell: bash
+        env:
+          PRIVATE_KEY_SECRET_B64: ${{ secrets.PAYLOAD_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p work/envelope output/plaintext
+
+          printf '%s' "$PRIVATE_KEY_SECRET_B64" | base64 --decode > work/private-key-secret.bin
+          base64 --decode gha-rsa-private.enc.b64 > work/private-key.pem.enc
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -pass file:work/private-key-secret.bin \
+            -in work/private-key.pem.enc -out work/private-key.pem
+          chmod 600 work/private-key.pem
+
+          git show 00e7bad083407fc97293d2da530d4697a436baf6:exchange/smtp-cbt-20261221-r1-50866560292-1-payload-key.enc.b64 \
+            > work/payload-key.enc.b64
+          base64 --decode work/payload-key.enc.b64 > work/payload-key.enc
+          openssl pkeyutl -decrypt -inkey work/private-key.pem \
+            -pkeyopt rsa_padding_mode:oaep \
+            -pkeyopt rsa_oaep_md:sha256 \
+            -pkeyopt rsa_mgf1_md:sha256 \
+            -in work/payload-key.enc -out work/master-key.bin
+          test "$(wc -c < work/master-key.bin)" -eq 64
+
+          unzip -q recovery/smtp-cbt-r1-results.zip -d work/envelope
+          python3 - <<'PY'
+          from pathlib import Path
+          import base64, hashlib, hmac, json
+
+          work = Path('work')
+          env = work / 'envelope'
+          enc_path = next(env.glob('*-results.enc'))
+          iv_path = next(env.glob('*-results.iv.b64'))
+          tag_path = next(env.glob('*-results.hmac'))
+
+          enc = enc_path.read_bytes()
+          iv = base64.b64decode(iv_path.read_text().strip())
+          expected = bytes.fromhex(tag_path.read_text().strip())
+          master = (work / 'master-key.bin').read_bytes()
+          enc_key = hmac.new(master, b'smtp-cbt-output-encryption-r1', hashlib.sha256).digest()
+          mac_key = hmac.new(master, b'smtp-cbt-output-authentication-r1', hashlib.sha256).digest()
+          actual = hmac.new(mac_key, iv + enc, hashlib.sha256).digest()
+          if not hmac.compare_digest(actual, expected):
+              raise SystemExit('result HMAC mismatch')
+
+          (work / 'result-key.hex').write_text(enc_key.hex())
+          (work / 'result-iv.hex').write_text(iv.hex())
+          receipt = {
+              'exchange_id': 'smtp-cbt-20261221-r1-50866560292-1',
+              'result_hmac': 'PASS',
+              'encrypted_result_sha256': hashlib.sha256(enc).hexdigest(),
+              'outer_envelope_sha256': hashlib.sha256(Path('recovery/smtp-cbt-r1-results.zip').read_bytes()).hexdigest(),
+          }
+          Path('output/recovery-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+          PY
+
+          ENC_FILE="$(find work/envelope -maxdepth 1 -name '*-results.enc' -print -quit)"
+          openssl enc -d -aes-256-cbc \
+            -K "$(cat work/result-key.hex)" \
+            -iv "$(cat work/result-iv.hex)" \
+            -in "$ENC_FILE" -out work/results.zip
+          unzip -t work/results.zip
+          unzip -q work/results.zip -d output/plaintext
+          sha256sum work/results.zip > output/plaintext-zip.sha256
+          find output/plaintext -type f -print0 | sort -z | xargs -0 sha256sum > output/plaintext-files.sha256
+
+          rm -f work/private-key-secret.bin work/private-key.pem.enc work/private-key.pem \
+            work/payload-key.enc.b64 work/payload-key.enc work/master-key.bin \
+            work/result-key.hex work/result-iv.hex
+
+      - name: Upload recovered synthetic result evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: smtp-cbt-r1-recovered-plaintext
+          path: output
+          if-no-files-found: error
+          retention-days: 1

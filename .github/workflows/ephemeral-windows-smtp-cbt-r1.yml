@@ -1,4 +1,4 @@
-name: Encrypted Windows SMTP CBT clean-room r1
+name: Encrypted Windows SMTP native SSPI control r3
 
 on:
   push:
@@ -15,8 +15,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     env:
-      EXCHANGE_BASE: smtp-cbt-20261221-r1
-      PAYLOAD_AUTH_SHA256: 82718320ee3bfe48ad1d784e2c93b721f34ed2153b7165adef56878e076e43e0
+      EXCHANGE_BASE: smtp-sspi-native-20261222-r3
+      PAYLOAD_AUTH_SHA256: 54ca435da242de602ee00a0b50a4536be5fd177477a548d75860cad422fb720d
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -38,7 +38,7 @@ jobs:
           New-Item -ItemType Directory -Force $work, (Join-Path $PWD 'exchange') | Out-Null
           "EXCHANGE_ID=$id" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "EXCHANGE_WORK=$work" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          git config user.name 'Ephemeral SMTP CBT clean-room exchange'
+          git config user.name 'Ephemeral SMTP native SSPI exchange'
           git config user.email '80965714+zerodaybugs@users.noreply.github.com'
           git pull --rebase origin main
           $rsa = [Security.Cryptography.RSA]::Create(3072)
@@ -50,7 +50,7 @@ jobs:
           $sha = Join-Path $PWD ("exchange\" + $id + '-public.sha256')
           ((Get-FileHash $pub -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($pub) + "`n") | Set-Content -Encoding ascii $sha
           git add $pub $sha
-          git commit -m "ci: publish ephemeral SMTP CBT key $id"
+          git commit -m "ci: publish ephemeral SMTP native SSPI key $id"
           for ($n = 1; $n -le 5; $n++) {
             git pull --rebase origin main
             git push origin HEAD:main
@@ -186,7 +186,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: smtp-cbt-encrypted-results-r1-${{ github.run_id }}-${{ github.run_attempt }}
+          name: smtp-sspi-native-encrypted-results-r3-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/encrypted-results/
           if-no-files-found: error
           retention-days: 1
@@ -195,4 +195,4 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          if ($env:PAYLOAD_RC -ne '0') { throw 'Payload infrastructure validation failed.' }
+          if ($env:PAYLOAD_RC -ne '0') { throw 'Native Windows SSPI matrix did not pass; inspect encrypted evidence.' }

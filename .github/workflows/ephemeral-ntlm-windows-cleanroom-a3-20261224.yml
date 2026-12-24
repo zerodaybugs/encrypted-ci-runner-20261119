@@ -1,0 +1,272 @@
+name: Ephemeral encrypted NTLM Windows clean room A3 20261224
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ephemeral-ntlm-windows-cleanroom-a3-20261224.yml
+
+permissions:
+  contents: write
+
+jobs:
+  windows-cleanroom:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      EXCHANGE_ID: ntlm-win-a3-20261224
+      PAYLOAD_AUTH_SHA256: 0d97456eb75256ddd41702a7a56657f82ae9309e3bd59e8571ccd5e3e55213ef
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      DOTNET_NOLOGO: 1
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Publish one-time payload public key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $work = Join-Path $env:RUNNER_TEMP $env:EXCHANGE_ID
+          New-Item -ItemType Directory -Force $work,exchange | Out-Null
+
+          $rsa = [System.Security.Cryptography.RSA]::Create(3072)
+          [IO.File]::WriteAllBytes((Join-Path $work 'private.pkcs8'), $rsa.ExportPkcs8PrivateKey())
+          $public = $rsa.ExportSubjectPublicKeyInfo()
+          $b64 = [Convert]::ToBase64String($public)
+          $lines = for ($i = 0; $i -lt $b64.Length; $i += 64) { $b64.Substring($i, [Math]::Min(64, $b64.Length - $i)) }
+          $pem = "-----BEGIN PUBLIC KEY-----`n" + ($lines -join "`n") + "`n-----END PUBLIC KEY-----`n"
+          $pubPath = "exchange/$env:EXCHANGE_ID-public.pem"
+          [IO.File]::WriteAllText((Join-Path $PWD $pubPath), $pem, [Text.UTF8Encoding]::new($false))
+          (Get-FileHash -Algorithm SHA256 $pubPath).Hash.ToLowerInvariant() | Set-Content -Encoding ascii "exchange/$env:EXCHANGE_ID-public.sha256"
+
+          git config user.name 'Ephemeral Windows clean-room exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add $pubPath "exchange/$env:EXCHANGE_ID-public.sha256"
+          git commit -m "ci: publish one-time Windows clean-room key $env:EXCHANGE_ID"
+          for ($n = 1; $n -le 8; $n++) {
+            git pull --rebase origin main
+            git push origin HEAD:main
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($n -eq 8) { throw 'public-key push failed' }
+            Start-Sleep -Seconds 2
+          }
+          "EXCHANGE_WORK=$work" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Receive and authenticate encrypted payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $prefix = "exchange/$env:EXCHANGE_ID"
+          $names = @('payload-key.enc.b64','payload.iv.b64','payload.hmac','payload.enc.b64')
+          $ready = $false
+          for ($i = 0; $i -lt 240; $i++) {
+            git fetch --quiet origin main
+            $ready = $true
+            foreach ($name in $names) {
+              git cat-file -e "origin/main:$prefix-$name" 2>$null
+              if ($LASTEXITCODE -ne 0) { $ready = $false; break }
+            }
+            if ($ready) { break }
+            Start-Sleep -Seconds 5
+          }
+          if (-not $ready) { throw 'encrypted payload timeout' }
+
+          foreach ($name in $names) {
+            $text = git show "origin/main:$prefix-$name"
+            [IO.File]::WriteAllText((Join-Path $env:EXCHANGE_WORK $name), (($text -join "`n") + "`n"), [Text.Encoding]::ASCII)
+          }
+
+          $wrapped = [Convert]::FromBase64String((Get-Content (Join-Path $env:EXCHANGE_WORK 'payload-key.enc.b64') -Raw).Trim())
+          $rsa = [System.Security.Cryptography.RSA]::Create()
+          $read = 0
+          $rsa.ImportPkcs8PrivateKey([IO.File]::ReadAllBytes((Join-Path $env:EXCHANGE_WORK 'private.pkcs8')), [ref]$read)
+          $key = $rsa.Decrypt($wrapped, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+          if ($key.Length -ne 64) { throw 'invalid payload key length' }
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'key.bin'), $key)
+
+          $iv = [Convert]::FromBase64String((Get-Content (Join-Path $env:EXCHANGE_WORK 'payload.iv.b64') -Raw).Trim())
+          $ciphertext = [Convert]::FromBase64String((Get-Content (Join-Path $env:EXCHANGE_WORK 'payload.enc.b64') -Raw).Trim())
+          $expectedMac = (Get-Content (Join-Path $env:EXCHANGE_WORK 'payload.hmac') -Raw).Trim().ToLowerInvariant()
+          $macInput = [byte[]]::new($iv.Length + $ciphertext.Length)
+          [Array]::Copy($iv, 0, $macInput, 0, $iv.Length)
+          [Array]::Copy($ciphertext, 0, $macInput, $iv.Length, $ciphertext.Length)
+          $hmac = [System.Security.Cryptography.HMACSHA256]::new($key[32..63])
+          $actualMacBytes = $hmac.ComputeHash($macInput)
+          $expectedMacBytes = [Convert]::FromHexString($expectedMac)
+          if (-not [System.Security.Cryptography.CryptographicOperations]::FixedTimeEquals($actualMacBytes, $expectedMacBytes)) { throw 'payload authentication failed' }
+
+          $aes = [System.Security.Cryptography.Aes]::Create()
+          $aes.Key = $key[0..31]
+          $aes.IV = $iv
+          $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+          $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+          $plain = $aes.CreateDecryptor().TransformFinalBlock($ciphertext, 0, $ciphertext.Length)
+          $zipPath = Join-Path $env:EXCHANGE_WORK 'payload.zip'
+          [IO.File]::WriteAllBytes($zipPath, $plain)
+          $payload = Join-Path $env:EXCHANGE_WORK 'payload'
+          [IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $payload)
+
+          $authHash = (Get-FileHash -Algorithm SHA256 (Join-Path $payload 'AUTH_TOKEN.bin')).Hash.ToLowerInvariant()
+          if ($authHash -ne $env:PAYLOAD_AUTH_SHA256) { throw 'payload authorization token mismatch' }
+          foreach ($line in Get-Content (Join-Path $payload 'PAYLOAD_SHA256SUMS.txt')) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "invalid payload sum line: $line" }
+            $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $payload $Matches[2])).Hash.ToLowerInvariant()
+            if ($actual -ne $Matches[1]) { throw "payload hash mismatch: $($Matches[2])" }
+          }
+          Remove-Item -Force (Join-Path $payload 'AUTH_TOKEN.bin')
+          "PAYLOAD_DIR=$payload" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Execute exact current .NET 10 and .NET 11 matrices
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $results = Join-Path $env:RUNNER_TEMP "$env:EXCHANGE_ID-results"
+          New-Item -ItemType Directory -Force $results | Out-Null
+          "RESULTS_DIR=$results" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $adminUser = 'msrca' + ([Guid]::NewGuid().ToString('N').Substring(0,8))
+          $regularUser = 'msrcu' + ([Guid]::NewGuid().ToString('N').Substring(0,8))
+          $adminPassword = 'Aa1!' + [Guid]::NewGuid().ToString('N').Substring(0,6) + 'Z9'
+          $regularPassword = 'Bb2!' + [Guid]::NewGuid().ToString('N').Substring(0,6) + 'Y8'
+
+          try {
+            & net.exe user $adminUser $adminPassword /add /passwordchg:no | Out-File (Join-Path $results 'account-admin-create.txt')
+            if ($LASTEXITCODE -ne 0) { throw "admin account creation failed: $LASTEXITCODE" }
+            & net.exe user $regularUser $regularPassword /add /passwordchg:no | Out-File (Join-Path $results 'account-user-create.txt')
+            if ($LASTEXITCODE -ne 0) { throw "regular account creation failed: $LASTEXITCODE" }
+            & net.exe localgroup Administrators $adminUser /add | Out-File (Join-Path $results 'account-admin-group.txt')
+            if ($LASTEXITCODE -ne 0) { throw "admin group assignment failed: $LASTEXITCODE" }
+
+            $env:NTLM_ADMIN_USER = $adminUser
+            $env:NTLM_ADMIN_PASSWORD = $adminPassword
+            $env:NTLM_REGULAR_USER = $regularUser
+            $env:NTLM_REGULAR_PASSWORD = $regularPassword
+            $env:NTLM_DOMAIN = $env:COMPUTERNAME
+            $env:DOTNET_ROLL_FORWARD = 'Disable'
+
+            $matrix = @(
+              @{ sdk = '10.0.405'; runtime = '10.0.16'; tfm = 'net10.0' },
+              @{ sdk = '11.0.101'; runtime = '11.0.1'; tfm = 'net11.0' }
+            )
+
+            foreach ($m in $matrix) {
+              $room = "$env:EXCHANGE_ID-$($m.tfm)"
+              $evidence = Join-Path $results $m.tfm
+              $out = Join-Path $env:EXCHANGE_WORK "out-$($m.tfm)"
+              New-Item -ItemType Directory -Force $evidence,$out | Out-Null
+              @"
+          {
+            "sdk": {
+              "version": "$($m.sdk)",
+              "rollForward": "disable",
+              "allowPrerelease": false
+            }
+          }
+          "@ | Set-Content -Encoding utf8NoBOM global.json
+
+              $selectedSdk = (& dotnet --version).Trim()
+              if ($selectedSdk -ne $m.sdk) { throw "wrong SDK for ${room}: $selectedSdk" }
+              & dotnet --info | Out-File -Encoding utf8 (Join-Path $evidence 'dotnet-info.txt')
+              & dotnet --list-sdks | Out-File -Encoding utf8 (Join-Path $evidence 'dotnet-sdks.txt')
+              & dotnet --list-runtimes | Out-File -Encoding utf8 (Join-Path $evidence 'dotnet-runtimes.txt')
+
+              $env:CLEANROOM_ID = $room
+              $env:EVIDENCE_DIR = $evidence
+              & dotnet build (Join-Path $env:PAYLOAD_DIR 'NtlmPoolCleanroom.csproj') -c Release -p:TargetFrameworkOverride=$($m.tfm) -p:RuntimeFrameworkVersion=$($m.runtime) -o $out --nologo 2>&1 | Tee-Object -FilePath (Join-Path $evidence 'build.log')
+              if ($LASTEXITCODE -ne 0) { throw "build failed for ${room}: $LASTEXITCODE" }
+
+              $runtimeConfig = Get-ChildItem $out -Filter '*.runtimeconfig.json' | Select-Object -First 1
+              Copy-Item $runtimeConfig.FullName (Join-Path $evidence 'runtimeconfig.json')
+              if ((Get-Content $runtimeConfig.FullName -Raw) -notmatch [regex]::Escape($m.runtime)) { throw "runtimeconfig does not bind $($m.runtime)" }
+
+              & dotnet (Join-Path $out 'NtlmPoolCleanroom.dll') 2>&1 | Tee-Object -FilePath (Join-Path $evidence 'run.log')
+              if ($LASTEXITCODE -ne 0) { throw "harness failed for ${room}: $LASTHITCODE" }
+              if (!(Test-Path (Join-Path $evidence 'result.json'))) { throw "result.json missing for $room" }
+
+              Get-FileHash -Algorithm SHA256 (Join-Path $env:PAYLOAD_DIR 'Program.cs'),(Join-Path $env:PAYLOAD_DIR 'NtlmPoolCleanroom.csproj'),(Join-Path $out 'NtlmPoolCleanroom.dll'),(Join-Path $evidence 'result.json'),(Join-Path $evidence 'runtimeconfig.json') | ForEach-Object {
+                " {0}  {1}" -f $_.Hash.ToLowerInvariant(),$_.Path
+              } | Set-Content -Encoding ascii (Join-Path $evidence 'SHA256SUMS.txt')
+
+              $r = Get-Content (Join-Path $evidence 'result.json') -Raw | ConvertFrom-Json
+              @(
+                "room=$room",
+                "framework=$($r.environment.framework)",
+                "os=$($r.environment.os)",
+                "vulnerabilityObserved=$($r.vulnerabilityObserved)",
+                "decision=$($r.decision)",
+                "adminThenUserCrossed=$($r.controls.adminThenUserCrossed)",
+                "userThenAdminCrossed=$($r.controls.userThenAdminCrossed)",
+                "closeControlPass=$($r.controls.closeControlPass)",
+                "separateControlPass=$($r.controls.separateControlPass)"
+              ) | Set-Content -Encoding ascii (Join-Path $evidence 'summary.txt')
+              Get-Content (Join-Path $evidence 'summary.txt')
+            }
+
+            Get-ComputerInfo | Select-Object WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture,CsNumberOfLogicalProcessors | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $results 'windows.json')
+            @(
+              "github_sha=$env:GITHUB_SHA",
+              "github_run_id=$env:GITHUB_RUN_ID",
+              "exchange_id=$env:EXCHANGE_ID"
+            ) | Set-Content -Encoding ascii (Join-Path $results 'ci.txt')
+          }
+          finally {
+            & net.exe user $adminUser /delete | Out-Null
+            & net.exe user $regularUser /delete | Out-Null
+          }
+
+      - name: Encrypt and publish ciphertext evidence
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = [IO.File]::ReadAllBytes((Join-Path $env:EXCHANGE_WORK 'key.bin'))
+          if ($key.Length -ne 64) { throw 'result key unavailable' }
+          $resultZip = Join-Path $env:EXCHANGE_WORK 'results.zip'
+          if (Test-Path $resultZip) { Remove-Item -Force $resultZip }
+          Compress-Archive -Path (Join-Path $env:RESULTS_DIR '*') -DestinationPath $resultZip -CompressionLevel Optimal
+          $plain = [IO.File]::ReadAllBytes($resultZip)
+          $iv = [byte[]]::new(16)
+          [System.Security.Cryptography.RandomNumberGenerator]::Fill($iv)
+          $aes = [System.Security.Cryptography.Aes]::Create()
+          $aes.Key = $key[0..31]
+          $aes.IV = $iv
+          $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+          $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+          $ciphertext = $aes.CreateEncryptor().TransformFinalBlock($plain, 0, $plain.Length)
+          $macInput = [byte[]]::new($iv.Length + $ciphertext.Length)
+          [Array]::Copy($iv, 0, $macInput, 0, $iv.Length)
+          [Array]::Copy($ciphertext, 0, $macInput, $iv.Length, $ciphertext.Length)
+          $hmac = [System.Security.Cryptography.HMACSHA256]::new($key[32..63])
+          $mac = $hmac.ComputeHash($macInput)
+
+          $prefix = "exchange/$env:EXCHANGE_ID-results"
+          [IO.File]::WriteAllText((Join-Path $PWD "$prefix.iv.b64"), ([Convert]::ToBase64String($iv) + "`n"), [Text.Encoding]::ASCII)
+          [IO.File]::WriteAllText((Join-Path $PWD "$prefix.hmac"), ([Convert]::ToHexString($mac).ToLowerInvariant() + "`n"), [Text.Encoding]::ASCII)
+          [IO.File]::WriteAllText((Join-Path $PWD "$prefix.enc.b64"), ([Convert]::ToBase64String($ciphertext) + "`n"), [Text.Encoding]::ASCII)
+          @(
+            "ciphertext_sha256=$((Get-FileHash -Algorithm SHA256 (Join-Path $PWD "$prefix.enc.b64")).Hash.ToLowerInvariant())",
+            "plaintext_zip_sha256=$((Get-FileHash -Algorithm SHA256 $resultZip).Hash.ToLowerInvariant())"
+          ) | Set-Content -Encoding ascii (Join-Path $PWD "$prefix.receipt")
+
+          git config user.name 'Ephemeral Windows clean-room exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "$prefix.iv.b64" "$prefix.hmac" "$prefix.enc.b64" "$prefix.receipt"
+          git commit -m "ci: publish encrypted Windows clean-room result $env:EXCHANGE_ID"
+          for ($n = 1; $n -le 8; $n++) {
+            git pull --rebase origin main
+            git push origin HEAD:main
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($n -eq 8) { throw 'encrypted-result push failed' }
+            Start-Sleep -Seconds 2
+          }
+          Remove-Item -Recurse -Force $env:EXCHANGE_WORK,$env:RESULTS_DIR -ErrorAction SilentlyContinue

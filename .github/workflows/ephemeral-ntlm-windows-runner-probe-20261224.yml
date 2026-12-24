@@ -1,0 +1,24 @@
+name: Ephemeral NTLM Windows runner probe 20261224
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ephemeral-ntlm-windows-runner-probe-20261224.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Record runner identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "os=$([System.Environment]::OSVersion.VersionString)"
+          Write-Host "arch=$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
+          Write-Host "computer=$env:COMPUTERNAME"
+          Write-Host "probe=PASS"

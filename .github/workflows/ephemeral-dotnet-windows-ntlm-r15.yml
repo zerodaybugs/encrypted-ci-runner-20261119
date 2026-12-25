@@ -19,7 +19,7 @@ jobs:
       matrix:
         room: [a, b]
     env:
-      EXCHANGE_BASE: ntlm-r15-20261225
+      EXCHANGE_BASE: ntlm-r15b-20261225
       ROOM: ${{ matrix.room }}
       PAYLOAD_AUTH_SHA256: 54a5931f8d95ff7e0a16b4a703d4dca31f426a8f35cabef6e1fcd65625623dbd
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
@@ -99,10 +99,11 @@ jobs:
           $key = $rsa.Decrypt($wrapped, [Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
           $rsa.Dispose()
           if ($key.Length -ne 64) { throw 'invalid payload key length' }
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'key.bin'), $key)
 
           $iv = [Convert]::FromBase64String(([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload.iv.b64')).Trim()))
           $ciphertext = [Convert]::FromBase64String(([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload.enc.b64')).Trim()))
-          $expectedMac = ([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload.hmac')).Trim().ToLowerInvariant()
+          $expectedMac = ([IO.File]::ReadAllText((Join-Path $env:EXCHANGE_WORK 'payload.hmac'))).Trim().ToLowerInvariant()
           $joined = [byte[]]::new($iv.Length + $ciphertext.Length)
           [Buffer]::BlockCopy($iv,0,$joined,0,$iv.Length)
           [Buffer]::BlockCopy($ciphertext,0,$joined,$iv.Length,$ciphertext.Length)
@@ -123,7 +124,7 @@ jobs:
           $zipPath = Join-Path $env:EXCHANGE_WORK 'payload.zip'
           [IO.File]::WriteAllBytes($zipPath,$plain)
 
-          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
           $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
           foreach ($entry in $zip.Entries) {
             $name = $entry.FullName
@@ -145,7 +146,6 @@ jobs:
           }
           Remove-Item -Force $tokenPath
           "PAYLOAD_DIR=$payload" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "PAYLOAD_KEY_B64=$([Convert]::ToBase64String($key))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Execute bounded Windows matrix
         shell: pwsh
@@ -171,8 +171,10 @@ jobs:
           $zip = Join-Path $env:RUNNER_TEMP "$env:EXCHANGE_ID-results.zip"
           Compress-Archive -Path (Join-Path $results '*') -DestinationPath $zip -Force
 
-          $key = [Convert]::FromBase64String($env:PAYLOAD_KEY_B64)
-          if ($key.Length -ne 64) { throw 'result key unavailable' }
+          $keyPath = Join-Path $env:EXCHANGE_WORK 'key.bin'
+          if (-not (Test-Path $keyPath)) { throw 'result key unavailable' }
+          $key = [IO.File]::ReadAllBytes($keyPath)
+          if ($key.Length -ne 64) { throw 'invalid result key length' }
           $iv = [byte[]]::new(16); [Security.Cryptography.RandomNumberGenerator]::Fill($iv)
           $plain = [IO.File]::ReadAllBytes($zip)
           $aes = [Security.Cryptography.Aes]::Create()
@@ -189,7 +191,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ntlm-r15-${{ matrix.room }}-encrypted
+          name: ntlm-r15b-${{ matrix.room }}-encrypted
           path: ${{ runner.temp }}/encrypted-results-${{ matrix.room }}/
           if-no-files-found: error
           retention-days: 1

@@ -1,4 +1,4 @@
-name: One-shot encrypted Windows NTLM clean-room r15d
+name: One-shot encrypted stock ASP.NET Core Negotiate clean-room r16
 
 on:
   push:
@@ -19,10 +19,10 @@ jobs:
       matrix:
         room: [a, b]
     env:
-      EXCHANGE_BASE: ntlm-r15d-20261225
+      EXCHANGE_BASE: ntlm-stock-r16-20261225
       ROOM: ${{ matrix.room }}
-      PAYLOAD_AUTH_SHA256: 54a5931f8d95ff7e0a16b4a703d4dca31f426a8f35cabef6e1fcd65625623dbd
-      PAYLOAD_CIPHERTEXT_SHA256: 0c178cff32c6a2a93fb20dda81fbb908580c102c1b23c34d767fe88e01b90cfd
+      PAYLOAD_AUTH_SHA256: cbbdf4316827ae583e4af42a0019f965f527bf20b0e5ec01eafd28f0931ebdc3
+      PAYLOAD_CIPHERTEXT_SHA256: 5d0896d1189ba2f22f87deb4b801fbe158aaa23a0ca92a22ec5b08bb241631e7
       DOTNET_CLI_TELEMETRY_OPTOUT: 1
       DOTNET_NOLOGO: 1
 
@@ -167,7 +167,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ntlm-r15d-${{ matrix.room }}-encrypted
+          name: ntlm-stock-r16-${{ matrix.room }}-encrypted
           path: ${{ runner.temp }}/encrypted-results-${{ matrix.room }}/
           if-no-files-found: error
           retention-days: 1

@@ -1,0 +1,100 @@
+name: generic-current-ga-audit-20261226
+
+on:
+  push:
+    branches: [generic-current-ga-audit-20261226]
+    paths:
+      - '.github/workflows/generic-current-ga-audit-20261226.yml'
+      - 'ci/current-ga-audit/**'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout audit harness
+        uses: actions/checkout@v4
+
+      - name: Clone exact public .NET 11.0.1 source sparsely
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --filter=blob:none --no-checkout --depth 1 --branch v11.0.1 \
+            https://github.com/dotnet/dotnet.git target
+          cd target
+          git sparse-checkout init --cone
+          git sparse-checkout set \
+            src/aspnetcore/src/Security \
+            src/aspnetcore/src/Identity \
+            src/aspnetcore/src/DataProtection \
+            src/aspnetcore/src/Middleware \
+            src/aspnetcore/src/Servers/Kestrel \
+            src/aspnetcore/src/SignalR \
+            src/aspnetcore/src/Components \
+            src/aspnetcore/src/Http \
+            src/aspnetcore/src/Mvc \
+            src/runtime/src/libraries/System.Net.Http \
+            src/runtime/src/libraries/System.Net.Security \
+            src/runtime/src/libraries/System.Net.Mail \
+            src/runtime/src/libraries/System.DirectoryServices.Protocols \
+            src/runtime/src/libraries/System.Security.Cryptography.Pkcs \
+            src/runtime/src/libraries/System.Security.Cryptography.Xml \
+            src/runtime/src/libraries/System.IO.Compression \
+            src/runtime/src/libraries/System.Formats.Tar \
+            src/runtime/src/libraries/System.Formats.Cbor \
+            src/sdk/src
+          git reset --hard HEAD
+          git rev-parse HEAD | tee ../source-commit.txt
+
+      - name: Run generic trust-boundary triage
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p results
+          python3 ci/current-ga-audit/scan.py target \
+            --minimum 22 \
+            --limit 700 \
+            --json results/candidates.json \
+            --markdown results/candidates.md \
+            | tee results/scanner-summary.json
+
+      - name: Produce focused inventories
+        shell: bash
+        run: |
+          set -euxo pipefail
+          rg -n -i --glob '*.cs' --glob '!**/test/**' --glob '!**/tests/**' \
+            '(security|credential|untrusted|attacker|impersonat|channel.?binding|authorization|authentication|symlink|race|TOCTOU|path traversal|canonical)' target \
+            > results/security-comments.txt || true
+          rg -n --glob '*.cs' --glob '!**/test/**' --glob '!**/tests/**' \
+            '(GetTempPath|GetTempFileName|FileMode\.(Create|CreateNew|OpenOrCreate|Truncate)|WriteAll(Text|Bytes)|Process\.Start|CreateSymbolicLink|ResolveLinkTarget)' target \
+            > results/file-boundaries.txt || true
+          rg -n --glob '*.cs' --glob '!**/test/**' --glob '!**/tests/**' \
+            '(AuthenticationSchemes|AuthorizationPolicy|FindFirst|NameIdentifier|ConcurrentDictionary|MemoryCache|Normalize\(|ToLowerInvariant\(|ToUpperInvariant\(|OrdinalIgnoreCase)' target \
+            > results/auth-cache-canonicalization.txt || true
+          rg -n --glob '*.cs' --glob '!**/test/**' --glob '!**/tests/**' \
+            '(TransportContext|ChannelBinding|ExtendedProtection|NegotiateAuthentication|NTLM|Kerberos|GSSAPI)' target \
+            > results/channel-binding.txt || true
+
+      - name: Record source and scanner identity
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cp source-commit.txt results/source-commit.txt
+          sha256sum ci/current-ga-audit/scan.py > results/scanner-sha256.txt
+          {
+            uname -a
+            python3 --version
+            git -C target status --short --branch
+            git -C target log -1 --format=fuller
+          } > results/environment.txt
+
+      - name: Upload generic audit output
+        uses: actions/upload-artifact@v4
+        with:
+          name: generic-current-ga-audit-results
+          path: results/
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,59 @@
+name: post-ga-hardening-audit-20261226
+
+on:
+  push:
+    branches: [generic-current-ga-audit-20261226]
+    paths:
+      - '.github/workflows/post-ga-hardening-audit-20261226.yml'
+      - 'ci/post-ga-diff/**'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone public VMR history
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --filter=blob:none --no-checkout https://github.com/dotnet/dotnet.git target
+          cd target
+          git fetch --no-tags origin main
+          git fetch origin refs/tags/v11.0.1:refs/tags/v11.0.1
+          git sparse-checkout init --cone
+          git sparse-checkout set \
+            src/aspnetcore/src \
+            src/runtime/src/libraries \
+            src/sdk/src \
+            src/efcore/src
+          git checkout origin/main -- .
+
+      - name: Rank post-GA public hardening changes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p results
+          python3 ci/post-ga-diff/audit.py target \
+            --base v11.0.1 \
+            --head origin/main \
+            --since 2026-12-08T00:00:00Z \
+            --limit 400 \
+            --json results/post-ga-candidates.json \
+            --markdown results/post-ga-candidates.md \
+            | tee results/post-ga-summary.json
+          git -C target rev-parse v11.0.1 > results/base-commit.txt
+          git -C target rev-parse origin/main > results/head-commit.txt
+          sha256sum ci/post-ga-diff/audit.py > results/scanner-sha256.txt
+
+      - name: Upload source-only results
+        uses: actions/upload-artifact@v4
+        with:
+          name: post-ga-hardening-audit-results
+          path: results/
+          if-no-files-found: error
+          retention-days: 7

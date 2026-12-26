@@ -15,13 +15,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        repo:
-          - dotnet/aspnetcore
-          - dotnet/runtime
-          - dotnet/sdk
-          - dotnet/efcore
-          - dotnet/wcf
-          - NuGet/NuGet.Client
+        include:
+          - repo: dotnet/aspnetcore
+            slug: dotnet-aspnetcore
+          - repo: dotnet/runtime
+            slug: dotnet-runtime
+          - repo: dotnet/sdk
+            slug: dotnet-sdk
+          - repo: dotnet/efcore
+            slug: dotnet-efcore
+          - repo: dotnet/wcf
+            slug: dotnet-wcf
+          - repo: NuGet/NuGet.Client
+            slug: NuGet-NuGet.Client
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -33,8 +39,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euxo pipefail
-          slug="${{ matrix.repo }}"
-          slug="${slug//\//-}"
+          slug='${{ matrix.slug }}'
           mkdir -p "results/$slug"
           python3 ci/post-ga-api/audit.py \
             --repo '${{ matrix.repo }}' \
@@ -48,7 +53,7 @@ jobs:
       - name: Upload ${{ matrix.repo }} results
         uses: actions/upload-artifact@v4
         with:
-          name: post-ga-api-${{ replace(matrix.repo, '/', '-') }}
+          name: post-ga-api-${{ matrix.slug }}
           path: results/
           if-no-files-found: error
           retention-days: 7

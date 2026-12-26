@@ -1,0 +1,54 @@
+name: post-ga-api-audit-20261226
+
+on:
+  push:
+    branches: [generic-current-ga-audit-20261226]
+    paths:
+      - '.github/workflows/post-ga-api-audit-20261226.yml'
+      - 'ci/post-ga-api/**'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        repo:
+          - dotnet/aspnetcore
+          - dotnet/runtime
+          - dotnet/sdk
+          - dotnet/efcore
+          - dotnet/wcf
+          - NuGet/NuGet.Client
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Audit ${{ matrix.repo }}
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          slug="${{ matrix.repo }}"
+          slug="${slug//\//-}"
+          mkdir -p "results/$slug"
+          python3 ci/post-ga-api/audit.py \
+            --repo '${{ matrix.repo }}' \
+            --since '2026-12-08T00:00:00Z' \
+            --limit 250 \
+            --json "results/$slug/candidates.json" \
+            --markdown "results/$slug/candidates.md" \
+            | tee "results/$slug/summary.json"
+          sha256sum ci/post-ga-api/audit.py > "results/$slug/scanner-sha256.txt"
+
+      - name: Upload ${{ matrix.repo }} results
+        uses: actions/upload-artifact@v4
+        with:
+          name: post-ga-api-${{ replace(matrix.repo, '/', '-') }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 7

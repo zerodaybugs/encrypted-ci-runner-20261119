@@ -1,0 +1,94 @@
+name: One-shot Windows directory-lab preflight
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/_temporary-windows-directory-lab-preflight-20261227.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Record environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = Join-Path $env:RUNNER_TEMP 'directory-lab-preflight'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          [ordered]@{
+            timestampUtc = [DateTime]::UtcNow.ToString('o')
+            computer = $env:COMPUTERNAME
+            user = (whoami)
+            isAdministrator = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            os = [Environment]::OSVersion.VersionString
+            framework = [Environment]::Version.ToString()
+          } | ConvertTo-Json | Set-Content "$out\baseline.json"
+          Get-ComputerInfo | Out-String -Width 4096 | Set-Content "$out\computer-info.txt"
+          whoami /all | Out-String -Width 4096 | Set-Content "$out\whoami-all.txt"
+
+      - name: Probe and install local directory-lab capabilities
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = Join-Path $env:RUNNER_TEMP 'directory-lab-preflight'
+          $serverManager = $false
+          try {
+            Import-Module ServerManager -ErrorAction Stop
+            $serverManager = $true
+            Get-WindowsFeature AD-Domain-Services,ADLDS,Containers,Hyper-V,RSAT-ADDS*,RSAT-ADLDS | Format-List * | Out-String -Width 4096 | Set-Content "$out\features-before.txt"
+            try {
+              $install = Install-WindowsFeature ADLDS -IncludeManagementTools -ErrorAction Stop
+              $install | Format-List * | Out-String -Width 4096 | Set-Content "$out\adlds-install.txt"
+            } catch {
+              $_ | Format-List * -Force | Out-String -Width 4096 | Set-Content "$out\adlds-install-error.txt"
+            }
+            Get-WindowsFeature AD-Domain-Services,ADLDS,Containers,Hyper-V,RSAT-ADDS*,RSAT-ADLDS | Format-List * | Out-String -Width 4096 | Set-Content "$out\features-after.txt"
+          } catch {
+            $_ | Format-List * -Force | Out-String -Width 4096 | Set-Content "$out\servermanager-error.txt"
+          }
+
+          Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux,VirtualMachinePlatform,Microsoft-Hyper-V-All,Containers -ErrorAction SilentlyContinue | Format-List * | Out-String -Width 4096 | Set-Content "$out\optional-features.txt"
+          cmd /c 'wsl.exe --status' 2>&1 | Out-String -Width 4096 | Set-Content "$out\wsl-status.txt"
+          cmd /c 'wsl.exe --list --verbose' 2>&1 | Out-String -Width 4096 | Set-Content "$out\wsl-list.txt"
+          cmd /c 'docker version' 2>&1 | Out-String -Width 4096 | Set-Content "$out\docker-version.txt"
+          cmd /c 'docker info' 2>&1 | Out-String -Width 4096 | Set-Content "$out\docker-info.txt"
+          Get-Service docker,com.docker.service,LxssManager -ErrorAction SilentlyContinue | Format-List * | Out-String -Width 4096 | Set-Content "$out\services.txt"
+          Get-Command adaminstall.exe,dsdbutil.exe,ldp.exe,Install-ADDSForest,Install-ADDSDomainController -ErrorAction SilentlyContinue | Format-List * | Out-String -Width 4096 | Set-Content "$out\directory-tools.txt"
+          Get-ChildItem "$env:WINDIR\ADAM" -Recurse -ErrorAction SilentlyContinue | Select-Object FullName,Length | Format-Table -AutoSize | Out-String -Width 4096 | Set-Content "$out\adam-tree.txt"
+
+          $adlds = $false
+          if ($serverManager) {
+            try { $adlds = [bool](Get-WindowsFeature ADLDS -ErrorAction Stop).Installed } catch {}
+          }
+          $adam = Test-Path "$env:WINDIR\ADAM\adaminstall.exe"
+          $docker = $false
+          try { docker info *> $null; if ($LASTEXITCODE -eq 0) { $docker = $true } } catch {}
+          $wsl = $false
+          try { wsl.exe --status *> $null; if ($LASTEXITCODE -eq 0) { $wsl = $true } } catch {}
+          $addsTools = [bool](Get-Command Install-ADDSForest -ErrorAction SilentlyContinue)
+          [ordered]@{
+            timestampUtc = [DateTime]::UtcNow.ToString('o')
+            serverManagerAvailable = $serverManager
+            adldsInstalled = $adlds
+            adamInstallPresent = $adam
+            addsDeploymentToolsPresent = $addsTools
+            dockerUsable = $docker
+            wslUsable = $wsl
+            nextGate = if ($adlds -and $adam) { 'GO_ADLDS_INSTANCE_PROVISIONING_PROBE' } elseif ($docker) { 'GO_DOCKER_DIRECTORY_PROBE' } elseif ($wsl) { 'GO_WSL_DIRECTORY_PROBE' } elseif ($addsTools) { 'HOLD_ADDS_PROMOTION_REBOOT_RISK' } else { 'HOLD_NO_LOCAL_DIRECTORY_LAB' }
+          } | ConvertTo-Json | Set-Content "$out\decision.json"
+          Get-Content "$out\decision.json"
+
+      - name: Upload environment evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-directory-lab-preflight-20261227
+          path: ${{ runner.temp }}/directory-lab-preflight/
+          if-no-files-found: error
+          retention-days: 1

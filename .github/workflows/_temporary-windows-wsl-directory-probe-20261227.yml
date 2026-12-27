@@ -1,0 +1,86 @@
+name: One-shot Windows WSL directory probe
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/_temporary-windows-wsl-directory-probe-20261227.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Import Alpine as WSL1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'wsl-directory-probe'
+          $root = Join-Path $env:RUNNER_TEMP 'AlpineDirectoryLab'
+          New-Item -ItemType Directory -Force -Path $out,$root | Out-Null
+          try { wsl.exe --unregister DirectoryLab *> $null } catch {}
+          $html = (Invoke-WebRequest 'https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/').Content
+          $matches = [regex]::Matches($html, 'alpine-minirootfs-([0-9]+\.[0-9]+\.[0-9]+)-x86_64\.tar\.gz')
+          if ($matches.Count -eq 0) { throw 'No Alpine minirootfs found' }
+          $versions = $matches | ForEach-Object { [version]$_.Groups[1].Value } | Sort-Object -Descending -Unique
+          $version = $versions[0].ToString()
+          $name = "alpine-minirootfs-$version-x86_64.tar.gz"
+          $url = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/$name"
+          Invoke-WebRequest $url -OutFile (Join-Path $env:RUNNER_TEMP $name)
+          Get-FileHash (Join-Path $env:RUNNER_TEMP $name) -Algorithm SHA256 | Format-List * | Out-String | Set-Content "$out\alpine-hash.txt"
+          wsl.exe --set-default-version 1
+          wsl.exe --import DirectoryLab $root (Join-Path $env:RUNNER_TEMP $name) --version 1
+          if ($LASTEXITCODE -ne 0) { throw "wsl import failed: $LASTEXITCODE" }
+          wsl.exe -d DirectoryLab -u root -- sh -lc 'cat /etc/alpine-release; uname -a; id' 2>&1 | Out-String -Width 4096 | Set-Content "$out\wsl-baseline.txt"
+
+      - name: Install and provision isolated Samba AD
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = Join-Path $env:RUNNER_TEMP 'wsl-directory-probe'
+          wsl.exe -d DirectoryLab -u root -- sh -lc 'apk update' 2>&1 | Out-String -Width 4096 | Set-Content "$out\apk-update.txt"
+          wsl.exe -d DirectoryLab -u root -- sh -lc 'apk search -x samba-dc; apk search -x samba; apk search -x samba-tools' 2>&1 | Out-String -Width 4096 | Set-Content "$out\apk-search.txt"
+          wsl.exe -d DirectoryLab -u root -- sh -lc 'apk add samba samba-dc samba-dc-libs samba-tools krb5 bind-tools iproute2 procps python3' 2>&1 | Out-String -Width 4096 | Set-Content "$out\apk-install.txt"
+          $installRc = $LASTEXITCODE
+          wsl.exe -d DirectoryLab -u root -- sh -lc 'samba --version; samba-tool --version; find /usr -maxdepth 3 -type f -name samba-tool -o -name samba 2>/dev/null | sort' 2>&1 | Out-String -Width 4096 | Set-Content "$out\samba-version.txt"
+          wsl.exe -d DirectoryLab -u root -- sh -lc "rm -f /etc/samba/smb.conf; samba-tool domain provision --realm=LAB.TEST --domain=LAB --server-role=dc --dns-backend=SAMBA_INTERNAL --adminpass='Synthetic-Directory-Only-2026!' --use-rfc2307" 2>&1 | Out-String -Width 4096 | Set-Content "$out\provision.txt"
+          $provisionRc = $LASTEXITCODE
+          wsl.exe -d DirectoryLab -u root -- sh -lc 'test -f /etc/samba/smb.conf && { printf "\n[global]\n" >/dev/null; sed -i "/^[[:space:]]*interfaces[[:space:]]*=/d;/^[[:space:]]*bind interfaces only[[:space:]]*=/d;/^[[:space:]]*smb ports[[:space:]]*=/d" /etc/samba/smb.conf; sed -i "/^\[global\]/a\        interfaces = lo\n        bind interfaces only = yes\n        smb ports = 1445" /etc/samba/smb.conf; }; cat /etc/samba/smb.conf' 2>&1 | Out-String -Width 4096 | Set-Content "$out\smb-conf.txt"
+          wsl.exe -d DirectoryLab -u root -- sh -lc 'nohup samba -i -M single --debug-stdout --debuglevel=2 >/tmp/samba.log 2>&1 & echo $! >/tmp/samba.pid; sleep 12; cat /tmp/samba.pid; ps -ef; ss -lntup; cat /tmp/samba.log' 2>&1 | Out-String -Width 8192 | Set-Content "$out\samba-start.txt"
+          $open = $false
+          for ($i=0; $i -lt 30; $i++) {
+            if ((Test-NetConnection 127.0.0.1 -Port 389 -WarningAction SilentlyContinue).TcpTestSucceeded) { $open = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          netstat -ano | Out-String -Width 4096 | Set-Content "$out\windows-netstat.txt"
+          wsl.exe -d DirectoryLab -u root -- sh -lc "ldapsearch -LLL -x -H ldap://127.0.0.1:389 -s base -b '' defaultNamingContext dnsHostName supportedCapabilities" 2>&1 | Out-String -Width 4096 | Set-Content "$out\rootdse.txt"
+          $rootDseRc = $LASTEXITCODE
+          [ordered]@{
+            timestampUtc = [DateTime]::UtcNow.ToString('o')
+            apkInstallRc = $installRc
+            provisionRc = $provisionRc
+            ldap389Open = $open
+            rootDseRc = $rootDseRc
+            nextGate = if ($installRc -eq 0 -and $provisionRc -eq 0 -and $open -and $rootDseRc -eq 0) { 'GO_WINDOWS_STOCK_CLIENT_MATRIX' } else { 'HOLD_WSL_SAMBA_AD_FAILED' }
+          } | ConvertTo-Json | Set-Content "$out\decision.json"
+          Get-Content "$out\decision.json"
+          exit 0
+
+      - name: Upload probe evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-wsl-directory-probe-20261227
+          path: ${{ runner.temp }}/wsl-directory-probe/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce probe
+        shell: pwsh
+        run: |
+          $d = Get-Content (Join-Path $env:RUNNER_TEMP 'wsl-directory-probe/decision.json') -Raw | ConvertFrom-Json
+          if ($d.nextGate -ne 'GO_WINDOWS_STOCK_CLIENT_MATRIX') { throw $d.nextGate }

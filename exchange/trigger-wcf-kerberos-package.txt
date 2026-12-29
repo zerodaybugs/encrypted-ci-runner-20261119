@@ -1,0 +1,3 @@
+triggered_utc=2026-12-29T21:55:00Z
+lane=wcf-linux-kerberos-cbt
+change=Kerberos-to-Negotiate-package

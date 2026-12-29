@@ -12,8 +12,16 @@ listener.Start();
 var serverTask = Task.Run(async () =>
 {
     var context = await listener.GetContextAsync();
-    using var reader = new StreamReader(context.Request.InputStream, context.Request.ContentEncoding ?? Encoding.UTF8);
-    var body = await reader.ReadToEndAsync();
+    var expectedLength = checked((int)context.Request.ContentLength64);
+    var bodyBytes = new byte[expectedLength];
+    var offset = 0;
+    while (offset < bodyBytes.Length)
+    {
+        var read = await context.Request.InputStream.ReadAsync(bodyBytes.AsMemory(offset));
+        if (read == 0) throw new EndOfStreamException($"Request ended after {offset} of {bodyBytes.Length} bytes.");
+        offset += read;
+    }
+    var body = Encoding.UTF8.GetString(bodyBytes);
     var bytes = Encoding.UTF8.GetBytes("ok:" + body);
     context.Response.StatusCode = 200;
     context.Response.ContentLength64 = bytes.Length;

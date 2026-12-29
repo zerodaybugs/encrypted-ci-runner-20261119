@@ -1,0 +1,4 @@
+fa7289f845c12539ed3a28aa2d7e03f713756a812ff06d2100b22155be9e1a6f  exchange/wcf-https-cbt-win-r3-20261229-c-results/SHA256SUMS.txt
+b173c53d5e84cd812a661dbee5ec64f4124c6f7b7eeab3cc807b89c4a2864c4e  exchange/wcf-https-cbt-win-r3-20261229-c-results/results.enc
+15c9f5d062e2235bdb568ec8816a7c7866816aa30cc80031228b36508fd44830  exchange/wcf-https-cbt-win-r3-20261229-c-results/results.hmac
+5f71945ad706d0ff3921933ec4a8dc55cfdcfc6f91d3aa599ed5471ff5f618e0  exchange/wcf-https-cbt-win-r3-20261229-c-results/results.iv.b64

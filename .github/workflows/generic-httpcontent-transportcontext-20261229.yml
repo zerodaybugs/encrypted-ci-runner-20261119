@@ -1,0 +1,86 @@
+name: Generic Windows HTTPS TransportContext probe
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/generic-httpcontent-transportcontext-20261229.yml
+      - generic-probes/httpcontent-transportcontext/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Configure disposable HTTPS listener certificate
+        id: cert
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert = New-SelfSignedCertificate -DnsName 'localhost' -CertStoreLocation 'Cert:\LocalMachine\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(1)
+          Export-Certificate -Cert $cert -FilePath "$env:RUNNER_TEMP\transport-context.cer" | Out-Null
+          Import-Certificate -FilePath "$env:RUNNER_TEMP\transport-context.cer" -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+          netsh http delete sslcert ipport=0.0.0.0:9444 2>$null | Out-Null
+          netsh http delete urlacl url=https://+:9444/ 2>$null | Out-Null
+          netsh http add urlacl url=https://+:9444/ user=Everyone | Out-Host
+          netsh http add sslcert ipport=0.0.0.0:9444 certhash=$($cert.Thumbprint) appid='{3F487880-4BDE-42D6-916C-ABDA88AE6902}' certstorename=MY | Out-Host
+          "thumbprint=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Run exact current runtimes
+        working-directory: generic-probes/httpcontent-transportcontext
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet --list-sdks | Set-Content installed-sdks.txt
+          dotnet --list-runtimes | Set-Content installed-runtimes.txt
+          dotnet run -c Release --project Probe.csproj 2>&1 | Tee-Object -FilePath probe-console-10.txt
+          dotnet run -c Release --project Probe11.csproj 2>&1 | Tee-Object -FilePath probe-console-11.txt
+          $r10 = Get-Content probe-result-10.json | ConvertFrom-Json
+          $r11 = Get-Content probe-result-11.json | ConvertFrom-Json
+          if (-not $r10.pass -or -not $r11.pass) { throw 'TransportContext/CBT gate failed' }
+
+      - name: Record hashes
+        if: always()
+        working-directory: generic-probes/httpcontent-transportcontext
+        run: |
+          Get-ChildItem -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLowerInvariant())  $($_.Path | Split-Path -Leaf)" } | Set-Content SHA256SUMS.txt
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: generic-windows-httpcontent-transportcontext-20261229
+          path: |
+            generic-probes/httpcontent-transportcontext/probe-result-10.json
+            generic-probes/httpcontent-transportcontext/probe-result-11.json
+            generic-probes/httpcontent-transportcontext/probe-console-10.txt
+            generic-probes/httpcontent-transportcontext/probe-console-11.txt
+            generic-probes/httpcontent-transportcontext/installed-sdks.txt
+            generic-probes/httpcontent-transportcontext/installed-runtimes.txt
+            generic-probes/httpcontent-transportcontext/SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Cleanup
+        if: always()
+        run: |
+          netsh http delete sslcert ipport=0.0.0.0:9444 2>$null | Out-Null
+          netsh http delete urlacl url=https://+:9444/ 2>$null | Out-Null
+          $thumb = '${{ steps.cert.outputs.thumbprint }}'
+          if ($thumb) {
+            Remove-Item "Cert:\LocalMachine\My\$thumb" -ErrorAction SilentlyContinue
+            Remove-Item "Cert:\LocalMachine\Root\$thumb" -ErrorAction SilentlyContinue
+          }

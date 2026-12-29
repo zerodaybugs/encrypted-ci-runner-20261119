@@ -11,10 +11,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: generic-httpcontent-transportcontext
+  cancel-in-progress: true
+
 jobs:
   probe:
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 8
     defaults:
       run:
         shell: pwsh
@@ -26,19 +30,6 @@ jobs:
           dotnet-version: |
             10.0.405
             11.0.101
-
-      - name: Configure disposable HTTPS listener certificate
-        id: cert
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $cert = New-SelfSignedCertificate -DnsName 'localhost' -CertStoreLocation 'Cert:\LocalMachine\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(1)
-          Export-Certificate -Cert $cert -FilePath "$env:RUNNER_TEMP\transport-context.cer" | Out-Null
-          Import-Certificate -FilePath "$env:RUNNER_TEMP\transport-context.cer" -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
-          netsh http delete sslcert ipport=0.0.0.0:9444 2>$null | Out-Null
-          netsh http delete urlacl url=https://+:9444/ 2>$null | Out-Null
-          netsh http add urlacl url=https://+:9444/ user=Everyone | Out-Host
-          netsh http add sslcert ipport=0.0.0.0:9444 certhash=$($cert.Thumbprint) appid='{3F487880-4BDE-42D6-916C-ABDA88AE6902}' certstorename=MY | Out-Host
-          "thumbprint=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Run exact current runtimes
         working-directory: generic-probes/httpcontent-transportcontext
@@ -56,7 +47,16 @@ jobs:
         if: always()
         working-directory: generic-probes/httpcontent-transportcontext
         run: |
-          Get-ChildItem -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLowerInvariant())  $($_.Path | Split-Path -Leaf)" } | Set-Content SHA256SUMS.txt
+          Get-ChildItem -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $($_.Path | Split-Path -Leaf)"
+          } | Set-Content SHA256SUMS.txt
+
+      - name: Emit compact result
+        if: always()
+        working-directory: generic-probes/httpcontent-transportcontext
+        run: |
+          if (Test-Path probe-result-10.json) { Get-Content probe-result-10.json }
+          if (Test-Path probe-result-11.json) { Get-Content probe-result-11.json }
 
       - name: Upload evidence
         if: always()
@@ -73,14 +73,3 @@ jobs:
             generic-probes/httpcontent-transportcontext/SHA256SUMS.txt
           if-no-files-found: warn
           retention-days: 1
-
-      - name: Cleanup
-        if: always()
-        run: |
-          netsh http delete sslcert ipport=0.0.0.0:9444 2>$null | Out-Null
-          netsh http delete urlacl url=https://+:9444/ 2>$null | Out-Null
-          $thumb = '${{ steps.cert.outputs.thumbprint }}'
-          if ($thumb) {
-            Remove-Item "Cert:\LocalMachine\My\$thumb" -ErrorAction SilentlyContinue
-            Remove-Item "Cert:\LocalMachine\Root\$thumb" -ErrorAction SilentlyContinue
-          }

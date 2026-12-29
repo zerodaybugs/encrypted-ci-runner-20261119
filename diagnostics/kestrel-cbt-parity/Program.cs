@@ -1,9 +1,8 @@
 using Microsoft.AspNetCore.Http.Features;
 using System.Net;
+using System.Net.Http;
 using System.Net.Security;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
-using System.Security.Authentication;
 using System.Security.Authentication.ExtendedProtection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -31,7 +30,12 @@ app.Use(async (context, next) =>
     }
     await next();
 });
-app.MapGet("/probe", () => Results.Text("OK"));
+app.MapPost("/probe", async (HttpContext context) =>
+{
+    using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
+    string body = await reader.ReadToEndAsync();
+    return Results.Text("OK:" + body);
+});
 await app.StartAsync();
 
 byte[]? clientBytes = null;
@@ -40,30 +44,20 @@ string responseText = string.Empty;
 Exception? failure = null;
 try
 {
-    using var tcp = new TcpClient();
-    await tcp.ConnectAsync(IPAddress.Loopback, 8543);
-    using var tls = new SslStream(tcp.GetStream(), false, (_, presented, _, _) =>
-        presented is not null && string.Equals(new X509Certificate2(presented).Thumbprint, certificate.Thumbprint, StringComparison.OrdinalIgnoreCase));
-    await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+    using var handler = new SocketsHttpHandler
     {
-        TargetHost = "localhost",
-        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-        CertificateRevocationCheckMode = X509RevocationMode.NoCheck
-    });
-    using ChannelBinding? binding = tls.TransportContext?.GetChannelBinding(ChannelBindingKind.Endpoint);
-    clientBytes = CopyBinding(binding);
-    byte[] request = Encoding.ASCII.GetBytes("GET /probe HTTP/1.1\r\nHost: localhost:8543\r\nConnection: close\r\n\r\n");
-    await tls.WriteAsync(request);
-    await tls.FlushAsync();
-    using var memory = new MemoryStream();
-    byte[] buffer = new byte[4096];
-    while (true)
-    {
-        int read = await tls.ReadAsync(buffer);
-        if (read == 0) break;
-        await memory.WriteAsync(buffer.AsMemory(0, read));
-    }
-    responseText = Encoding.UTF8.GetString(memory.ToArray());
+        UseProxy = false,
+        SslOptions = new SslClientAuthenticationOptions
+        {
+            TargetHost = "localhost",
+            RemoteCertificateValidationCallback = (_, presented, _, _) =>
+                presented is not null && string.Equals(new X509Certificate2(presented).Thumbprint, certificate.Thumbprint, StringComparison.OrdinalIgnoreCase)
+        }
+    };
+    using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
+    using var content = new ProbeContent(bytes => clientBytes = bytes);
+    using HttpResponseMessage response = await client.PostAsync("https://localhost:8543/probe", content);
+    responseText = await response.Content.ReadAsStringAsync();
     serverBytes = await serverBindingTcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
 }
 catch (Exception exception)
@@ -77,7 +71,7 @@ finally
 
 var result = new
 {
-    schema = "zdb.kestrel-cbt-parity/v1",
+    schema = "zdb.kestrel-cbt-parity/v2",
     runtime = Environment.Version.ToString(),
     os = Environment.OSVersion.ToString(),
     certificateThumbprint = certificate.Thumbprint,
@@ -90,7 +84,8 @@ var result = new
     byteIdentical = clientBytes is not null && serverBytes is not null && clientBytes.AsSpan().SequenceEqual(serverBytes),
     clientHex = clientBytes is null ? null : Convert.ToHexString(clientBytes),
     serverHex = serverBytes is null ? null : Convert.ToHexString(serverBytes),
-    httpOk = responseText.Contains("200 OK", StringComparison.Ordinal),
+    httpOk = responseText == "OK:probe",
+    responseText,
     error = failure is null ? null : new { type = failure.GetType().FullName, message = failure.Message, chain = Chain(failure) }
 };
 string json = JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true });
@@ -129,4 +124,36 @@ static X509Certificate2 CreateCertificate(string dnsName)
     request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
     using X509Certificate2 temporary = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1));
     return X509CertificateLoader.LoadPkcs12(temporary.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+}
+
+sealed class ProbeContent : HttpContent
+{
+    private readonly Action<byte[]?> _capture;
+
+    public ProbeContent(Action<byte[]?> capture)
+    {
+        _capture = capture;
+        Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/plain");
+    }
+
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 5;
+        return true;
+    }
+
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+    {
+        using ChannelBinding? binding = context?.GetChannelBinding(ChannelBindingKind.Endpoint);
+        _capture(CopyBindingLocal(binding));
+        await stream.WriteAsync(Encoding.ASCII.GetBytes("probe"));
+    }
+
+    private static byte[]? CopyBindingLocal(ChannelBinding? binding)
+    {
+        if (binding is null || binding.IsInvalid || binding.IsClosed || binding.Size <= 0) return null;
+        byte[] bytes = new byte[binding.Size];
+        Marshal.Copy(binding.DangerousGetHandle(), bytes, 0, bytes.Length);
+        return bytes;
+    }
 }

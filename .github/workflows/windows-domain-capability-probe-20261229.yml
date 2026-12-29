@@ -1,0 +1,70 @@
+name: Windows domain capability probe 20261229
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-domain-capability-probe-20261229.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Collect non-secret platform capabilities
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = Join-Path $env:RUNNER_TEMP 'windows-domain-capability'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          [ordered]@{
+            utc = [DateTimeOffset]::UtcNow.ToString('O')
+            machine = $env:COMPUTERNAME
+            user = $env:USERNAME
+            windowsIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            os = (Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture)
+            computerSystem = (Get-CimInstance Win32_ComputerSystem | Select-Object Domain,PartOfDomain,HypervisorPresent,Model,Manufacturer)
+          } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $out 'platform.json')
+
+          foreach ($feature in @('Microsoft-Windows-Subsystem-Linux','VirtualMachinePlatform','Microsoft-Hyper-V-All','Containers')) {
+            try {
+              Get-WindowsOptionalFeature -Online -FeatureName $feature |
+                Select-Object FeatureName,State,RestartRequired |
+                ConvertTo-Json | Set-Content (Join-Path $out ("feature-$feature.json"))
+            } catch { $_ | Out-String | Set-Content (Join-Path $out ("feature-$feature-error.txt")) }
+          }
+
+          try { Get-WindowsFeature AD-Domain-Services,DNS,Hyper-V,Containers | Select-Object Name,InstallState | ConvertTo-Json | Set-Content (Join-Path $out 'server-features.json') } catch { $_ | Out-String | Set-Content (Join-Path $out 'server-features-error.txt') }
+          try { wsl --status *> (Join-Path $out 'wsl-status.txt') } catch { $_ | Out-String | Set-Content (Join-Path $out 'wsl-status-error.txt') }
+          try { wsl --list --verbose *> (Join-Path $out 'wsl-list.txt') } catch { $_ | Out-String | Set-Content (Join-Path $out 'wsl-list-error.txt') }
+          try { docker version *> (Join-Path $out 'docker-version.txt') } catch { $_ | Out-String | Set-Content (Join-Path $out 'docker-version-error.txt') }
+          try { docker info *> (Join-Path $out 'docker-info.txt') } catch { $_ | Out-String | Set-Content (Join-Path $out 'docker-info-error.txt') }
+          try { systeminfo *> (Join-Path $out 'systeminfo.txt') } catch { $_ | Out-String | Set-Content (Join-Path $out 'systeminfo-error.txt') }
+          try { bcdedit /enum '{current}' *> (Join-Path $out 'bcdedit-current.txt') } catch { $_ | Out-String | Set-Content (Join-Path $out 'bcdedit-error.txt') }
+          try { ksetup /dumpstate *> (Join-Path $out 'ksetup-dumpstate.txt') } catch { $_ | Out-String | Set-Content (Join-Path $out 'ksetup-error.txt') }
+
+          Get-ChildItem $out -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $($_.Path | Split-Path -Leaf)" } |
+            Set-Content (Join-Path $out 'SHA256SUMS.txt')
+          Get-Content (Join-Path $out 'platform.json')
+          Get-Content (Join-Path $out 'feature-Microsoft-Windows-Subsystem-Linux.json') -ErrorAction SilentlyContinue
+          Get-Content (Join-Path $out 'feature-VirtualMachinePlatform.json') -ErrorAction SilentlyContinue
+          Get-Content (Join-Path $out 'feature-Microsoft-Hyper-V-All.json') -ErrorAction SilentlyContinue
+          Get-Content (Join-Path $out 'server-features.json') -ErrorAction SilentlyContinue
+          Get-Content (Join-Path $out 'wsl-status.txt') -ErrorAction SilentlyContinue
+          Get-Content (Join-Path $out 'wsl-list.txt') -ErrorAction SilentlyContinue
+
+      - name: Upload capability evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-domain-capability-20261229
+          path: ${{ runner.temp }}/windows-domain-capability/
+          if-no-files-found: error
+          retention-days: 1

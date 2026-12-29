@@ -1,0 +1,3 @@
+triggered_utc=2026-12-29T20:27:00Z
+lane=wcf-https-windows-message-cbt
+mode=encrypted-local-synthetic

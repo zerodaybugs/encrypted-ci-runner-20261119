@@ -1,0 +1,180 @@
+name: ASP.NET Core Negotiate CBT semantics
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/aspnet-negotiate-cbt-semantics-20261229.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cbt-semantics:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Build local target and manual Negotiate client
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'aspnet-cbt-semantics'
+          $server=Join-Path $root 'server'
+          $client=Join-Path $root 'client'
+          New-Item -ItemType Directory -Force -Path $server,$client|Out-Null
+
+          @'
+          <Project Sdk="Microsoft.NET.Sdk.Web">
+            <PropertyGroup><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AssemblyName>CbtTarget</AssemblyName></PropertyGroup>
+            <ItemGroup><PackageReference Include="Microsoft.AspNetCore.Authentication.Negotiate" Version="11.0.1" /></ItemGroup>
+          </Project>
+          '@|Set-Content(Join-Path$server'Server.csproj')
+          @'
+          using Microsoft.AspNetCore.Authentication.Negotiate;
+          using Microsoft.AspNetCore.Authorization;
+          using System.Security.Principal;
+          using System.Text.Json;
+
+          var options=Parse(args);
+          string pfx=options["pfx"], password=options["password"], ready=options["ready"], stop=options["stop"], resultRoot=options["result-root"];
+          Directory.CreateDirectory(resultRoot);
+          var builder=WebApplication.CreateBuilder(args);
+          builder.WebHost.ConfigureKestrel(k=>k.ListenLocalhost(8543,o=>o.UseHttps(pfx,password)));
+          builder.Services.AddAuthentication(NegotiateDefaults.AuthenticationScheme).AddNegotiate();
+          builder.Services.AddAuthorization();
+          var app=builder.Build();
+          app.UseAuthentication();
+          app.UseAuthorization();
+          int protectedCount=0;
+          app.MapGet("/protected",[Authorize](HttpContext context)=>
+          {
+              int count=Interlocked.Increment(ref protectedCount);
+              string identity=context.User.Identity?.Name??"";
+              string receipt=$"PROTECTED;COUNT={count};IDENTITY={identity};UTC={DateTimeOffset.UtcNow:O}";
+              File.AppendAllText(Path.Combine(resultRoot,"protected-receipts.log"),receipt+Environment.NewLine);
+              return Results.Text(receipt);
+          });
+          app.MapGet("/anonymous",()=>Results.Text("ANONYMOUS"));
+          await app.StartAsync();
+          await File.WriteAllTextAsync(ready,JsonSerializer.Serialize(new{ready=true,pid=Environment.ProcessId,identity=WindowsIdentity.GetCurrent().Name,url="https://localhost:8543"}));
+          while(!File.Exists(stop)) await Task.Delay(200);
+          await app.StopAsync();
+          static Dictionary<string,string> Parse(string[] args){var d=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);for(int i=0;i<args.Length;i+=2)d[args[i].TrimStart('-')]=args[i+1];return d;}
+          '@|Set-Content(Join-Path$server'Program.cs')
+          dotnet publish (Join-Path$server'Server.csproj') -c Release -o (Join-Path$server'out')
+
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AssemblyName>CbtClient</AssemblyName></PropertyGroup>
+          </Project>
+          '@|Set-Content(Join-Path$client'Client.csproj')
+          @'
+          using System.Buffers;
+          using System.Net;
+          using System.Net.Security;
+          using System.Net.Sockets;
+          using System.Security.Authentication;
+          using System.Security.Authentication.ExtendedProtection;
+          using System.Security.Cryptography.X509Certificates;
+          using System.Security.Principal;
+          using System.Text;
+          using System.Text.Json;
+
+          var o=Parse(args); string mode=o["mode"], output=o["output"], caPath=o["ca"];
+          var result=new Dictionary<string,object?>{{"schema","zdb.aspnet-negotiate-cbt-semantics/v1"},{"mode",mode},{"utc",DateTimeOffset.UtcNow.ToString("O")},{"identity",WindowsIdentity.GetCurrent().Name}};
+          try
+          {
+              X509Certificate2 ca=X509CertificateLoader.LoadCertificateFromFile(caPath);
+              using TcpClient targetTcp=new(); await targetTcp.ConnectAsync("localhost",8543);
+              using SslStream targetTls=new(targetTcp.GetStream(),false,(s,c,ch,e)=>c!=null&&Verify(c,ca));
+              await targetTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions{TargetHost="localhost",EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,CertificateRevocationCheckMode=X509RevocationMode.NoCheck});
+              ChannelBinding? targetBinding=targetTls.TransportContext?.GetChannelBinding(ChannelBindingKind.Endpoint);
+              TcpClient? frontTcp=null; SslStream? frontTls=null; ChannelBinding? frontBinding=null;
+              if(mode=="mismatch")
+              {
+                  frontTcp=new TcpClient(); await frontTcp.ConnectAsync("localhost",9443);
+                  frontTls=new SslStream(frontTcp.GetStream(),false,(s,c,ch,e)=>c!=null&&Verify(c,ca));
+                  await frontTls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions{TargetHost="localhost",EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,CertificateRevocationCheckMode=X509RevocationMode.NoCheck});
+                  frontBinding=frontTls.TransportContext?.GetChannelBinding(ChannelBindingKind.Endpoint);
+              }
+              ChannelBinding? selected=mode switch{"missing"=>null,"matching"=>targetBinding,"mismatch"=>frontBinding,_=>throw new ArgumentException("mode")};
+              using var auth=new NegotiateAuthentication(new NegotiateAuthenticationClientOptions{Package="Negotiate",Credential=CredentialCache.DefaultNetworkCredentials,TargetName="HTTP/localhost",RequiredProtectionLevel=ProtectionLevel.Sign,RequireMutualAuthentication=false,AllowedImpersonationLevel=TokenImpersonationLevel.Impersonation,Binding=selected});
+              byte[] incoming=Array.Empty<byte>(); var statuses=new List<string>(); int statusCode=0; string body="";
+              for(int leg=0;leg<3;leg++)
+              {
+                  byte[]? outgoing=auth.GetOutgoingBlob(incoming,out NegotiateAuthenticationStatusCode status); statuses.Add(status.ToString());
+                  if(outgoing==null||outgoing.Length==0)break;
+                  await WriteRequest(targetTls,Convert.ToBase64String(outgoing));
+                  (statusCode,Dictionary<string,string> headers,body)=await ReadResponse(targetTls);
+                  string challenge=headers.TryGetValue("www-authenticate",out string? h)?h:"";
+                  string? token=challenge.Split(',').Select(x=>x.Trim()).FirstOrDefault(x=>x.StartsWith("Negotiate ",StringComparison.OrdinalIgnoreCase));
+                  incoming=token==null?Array.Empty<byte>():Convert.FromBase64String(token.Substring("Negotiate ".Length));
+                  if(statusCode!=401)break;
+              }
+              result["targetBindingNull"]=targetBinding==null; result["frontBindingNull"]=mode=="mismatch"&&frontBinding==null; result["statusCode"]=statusCode; result["body"]=body; result["statuses"]=statuses; result["isAuthenticated"]=auth.IsAuthenticated; result["package"]=auth.Package; result["pass"]=mode switch{"missing"=>statusCode==200,"matching"=>statusCode==200,"mismatch"=>statusCode!=200,_=>false};
+              frontBinding?.Dispose(); frontTls?.Dispose(); frontTcp?.Dispose(); targetBinding?.Dispose();
+          }
+          catch(Exception e){result["pass"]=false;result["error"]=new{type=e.GetType().FullName,message=e.Message,chain=Chain(e)};}
+          string json=JsonSerializer.Serialize(result,new JsonSerializerOptions{WriteIndented=true});File.WriteAllText(output,json);Console.WriteLine(json);return result["pass"] is true?0:20;
+
+          static async Task WriteRequest(SslStream stream,string token){string text=$"GET /protected HTTP/1.1\r\nHost: localhost:8543\r\nAuthorization: Negotiate {token}\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";byte[] b=Encoding.ASCII.GetBytes(text);await stream.WriteAsync(b);await stream.FlushAsync();}
+          static async Task<(int,Dictionary<string,string>,string)> ReadResponse(SslStream stream){var bytes=new List<byte>();byte[] one=new byte[1];while(true){int n=await stream.ReadAsync(one);if(n==0)throw new EndOfStreamException();bytes.Add(one[0]);int c=bytes.Count;if(c>=4&&bytes[c-4]==13&&bytes[c-3]==10&&bytes[c-2]==13&&bytes[c-1]==10)break;}string head=Encoding.ASCII.GetString(bytes.ToArray());string[] lines=head.Split(new[]{"\r\n"},StringSplitOptions.None);int code=int.Parse(lines[0].Split(' ')[1]);var h=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);foreach(string line in lines.Skip(1)){int i=line.IndexOf(':');if(i>0)h[line[..i].Trim()]=line[(i+1)..].Trim();}int len=h.TryGetValue("Content-Length",out string? v)?int.Parse(v):0;byte[] body=new byte[len];if(len>0)await stream.ReadExactlyAsync(body);return(code,h,Encoding.UTF8.GetString(body));}
+          static bool Verify(X509Certificate cert,X509Certificate2 ca){using var c=new X509Certificate2(cert);using var chain=new X509Chain();chain.ChainPolicy.TrustMode=X509ChainTrustMode.CustomRootTrust;chain.ChainPolicy.CustomTrustStore.Add(ca);chain.ChainPolicy.RevocationMode=X509RevocationMode.NoCheck;return chain.Build(c);}
+          static string[] Chain(Exception e){var a=new List<string>();for(Exception? x=e;x!=null;x=x.InnerException)a.Add(x.GetType().FullName+": "+x.Message);return a.ToArray();}
+          static Dictionary<string,string> Parse(string[] args){var d=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);for(int i=0;i<args.Length;i+=2)d[args[i].TrimStart('-')]=args[i+1];return d;}
+          '@|Set-Content(Join-Path$client'Program.cs')
+          dotnet publish (Join-Path$client'Client.csproj') -c Release -o (Join-Path$client'out')
+          "CBT_ROOT=$root"|Out-File$env:GITHUB_ENV -Append
+
+      - name: Configure disposable target and front TLS certificates
+        id: certs
+        run: |
+          $ErrorActionPreference='Stop';$root=$env:CBT_ROOT
+          $ca=New-SelfSignedCertificate -Type Custom -Subject 'CN=ZDB CBT Root' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -KeyUsage CertSign,CRLSign,DigitalSignature -NotAfter (Get-Date).AddDays(2) -TextExtension @('2.5.29.19={critical}{text}ca=TRUE&pathlength=0')
+          $target=New-SelfSignedCertificate -Type Custom -Subject 'CN=localhost' -DnsName localhost -Signer$ca -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -KeyUsage DigitalSignature,KeyEncipherment -NotAfter (Get-Date).AddDays(1) -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.1')
+          $front=New-SelfSignedCertificate -Type Custom -Subject 'CN=localhost' -DnsName localhost -Signer$ca -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -KeyUsage DigitalSignature,KeyEncipherment -NotAfter (Get-Date).AddDays(1) -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.1')
+          $password='ZdbCbt!'+[Guid]::NewGuid().ToString('N')
+          Export-PfxCertificate -Cert$target -FilePath(Join-Path$root'target.pfx') -Password(ConvertTo-SecureString$password-AsPlainText-Force)|Out-Null
+          Export-PfxCertificate -Cert$front -FilePath(Join-Path$root'front.pfx') -Password(ConvertTo-SecureString$password-AsPlainText-Force)|Out-Null
+          Export-Certificate -Cert$ca -FilePath(Join-Path$root'ca.cer')|Out-Null
+          "password=$password"|Out-File$env:GITHUB_OUTPUT -Append;"ca=$($ca.Thumbprint)"|Out-File$env:GITHUB_OUTPUT -Append;"target=$($target.Thumbprint)"|Out-File$env:GITHUB_OUTPUT -Append;"front=$($front.Thumbprint)"|Out-File$env:GITHUB_OUTPUT -Append
+
+      - name: Run target and CBT matrix
+        run: |
+          $ErrorActionPreference='Stop';$root=$env:CBT_ROOT;$result=Join-Path$env:RUNNER_TEMP'aspnet-cbt-results';New-Item -ItemType Directory -Force -Path$result|Out-Null
+          $stop=Join-Path$result'server.stop';$ready=Join-Path$result'server-ready.json';$serverDll=Join-Path$root'server/out/CbtTarget.dll';$clientDll=Join-Path$root'client/out/CbtClient.dll';$password='${{ steps.certs.outputs.password }}'
+          $server=Start-Process dotnet -ArgumentList @('exec',$serverDll,'--pfx',(Join-Path$root'target.pfx'),'--password',$password,'--ready',$ready,'--stop',$stop,'--result-root',$result) -PassThru -RedirectStandardOutput(Join-Path$result'server.stdout.log') -RedirectStandardError(Join-Path$result'server.stderr.log')
+          $frontScript=Join-Path$root'front.ps1';@'
+          param($Pfx,$Password,$Ready,$Stop)
+          $cert=[Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadPkcs12FromFile($Pfx,$Password,[Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
+          $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,9443);$listener.Start();'READY'|Set-Content$Ready
+          $client=$listener.AcceptTcpClient();$ssl=[Net.Security.SslStream]::new($client.GetStream(),$false);$ssl.AuthenticateAsServer($cert,$false,[Security.Authentication.SslProtocols]::Tls12-bor[Security.Authentication.SslProtocols]::Tls13,$false);while(-not(Test-Path$Stop)){Start-Sleep-Milliseconds 200};$ssl.Dispose();$client.Dispose();$listener.Stop()
+          '@|Set-Content$frontScript
+          $frontReady=Join-Path$result'front-ready.txt';$frontStop=Join-Path$result'front.stop';$front=Start-Process pwsh -ArgumentList @('-NoProfile','-File',$frontScript,'-Pfx',(Join-Path$root'front.pfx'),'-Password',$password,'-Ready',$frontReady,'-Stop',$frontStop) -PassThru -RedirectStandardOutput(Join-Path$result'front.stdout.log') -RedirectStandardError(Join-Path$result'front.stderr.log')
+          $deadline=[DateTimeOffset]::UtcNow.AddSeconds(30);while([DateTimeOffset]::UtcNow-lt$deadline-and(-not(Test-Path$ready)-or-not(Test-Path$frontReady))){Start-Sleep-Milliseconds 200};if(-not(Test-Path$ready)-or-not(Test-Path$frontReady)){throw'readiness timeout'}
+          $rows=@();foreach($mode in @('missing','matching','mismatch')){$out=Join-Path$result("$mode.json");&dotnet exec$clientDll --mode$mode --output$out --ca(Join-Path$root'ca.cer') *> (Join-Path$result("$mode.console.log"));$rc=$LASTEXITCODE;$rows+=Get-Content$out-Raw|ConvertFrom-Json;$rows[-1]|Add-Member rc$rc}
+          $rows|ConvertTo-Json-Depth20|Set-Content(Join-Path$result'matrix.json');$rows|ConvertTo-Json-Depth20|Write-Output
+          New-Item -ItemType File -Force -Path$stop,$frontStop|Out-Null;$server.WaitForExit(10000)|Out-Null;$front.WaitForExit(10000)|Out-Null
+
+      - name: Cleanup
+        if: always()
+        run: |
+          foreach($thumb in @('${{ steps.certs.outputs.ca }}','${{ steps.certs.outputs.target }}','${{ steps.certs.outputs.front }}')){if($thumb){Remove-Item"Cert:\CurrentUser\My\$thumb"-ErrorAction SilentlyContinue}}
+          exit 0
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aspnet-negotiate-cbt-semantics-20261229
+          path: ${{ runner.temp }}/aspnet-cbt-results/
+          if-no-files-found: error
+          retention-days: 1

@@ -1,0 +1,42 @@
+name: Stage corrected WCF r7 workflow
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/patch-wcf-r7.yml]
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Patch isolated r7 exchange
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('.github/workflows/ephemeral-windows-wcf-cbt-r6.yml')
+          s=p.read_text()
+          s=s.replace('One-shot encrypted Windows WCF CBT clean-room r6','One-shot encrypted Windows WCF CBT clean-room r7')
+          s=s.replace('wcf-https-cbt-win-r6-20261229-f','wcf-https-cbt-win-r7-20261229-g')
+          s=s.replace('4e99a55b32ce94c4dfb53913a56c9be94820740decc40ba8c56a7a58352b4cfd','e29d6245d74e2454aeb74973de4853b5de12123fd72ea4ce8758ab88408d4425')
+          s=s.replace('wcf-r6-enc','wcf-r7-enc').replace('wcf-r6-mac','wcf-r7-mac')
+          s=s.replace('wcf-r6-encrypted-results','wcf-r7-encrypted-results')
+          s=s.replace('WCF r6 public key','WCF r7 public key')
+          p.write_text(s)
+          PY
+          git config user.name 'WCF r7 workflow stage'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add .github/workflows/ephemeral-windows-wcf-cbt-r6.yml
+          git commit -m 'ci: run corrected Windows WCF CBT matrix r7'
+          for attempt in 1 2 3 4 5; do
+            git pull --rebase origin main
+            git push origin HEAD:main && exit 0
+            sleep 2
+          done
+          exit 1

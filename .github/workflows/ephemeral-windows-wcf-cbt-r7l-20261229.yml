@@ -95,7 +95,7 @@ jobs:
           openssl enc -d -aes-256-cbc -K (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'aes.hex')) -iv (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'iv.hex')) -in (Join-Path $channel 'payload.enc') -out (Join-Path $env:EXCHANGE_WORK 'payload.zip')
           if($LASTEXITCODE){throw 'payload decryption failed'}
           $payloadHash=(Get-FileHash -Algorithm SHA256 (Join-Path $env:EXCHANGE_WORK 'payload.zip')).Hash.ToLowerInvariant()
-          if($payloadHash-ne'ac1dd4343ecadd0334c9a864b8068bc052fe1d13f75301d4480c278d9848506b'){throw 'unexpected payload generation'}
+          if($payloadHash-ne'003f14bf49ae5696876f0c5773771996ada0de4e2f0b18dbe4fb8b13ef70e701'){throw 'unexpected payload generation'}
           @'
           import hashlib,os,pathlib,re,zipfile
           p=pathlib.Path(os.environ['EXCHANGE_WORK']); root=p/'payload'; root.mkdir()

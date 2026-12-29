@@ -1,0 +1,78 @@
+name: Windows WSL2 import feasibility 20261229
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-wsl2-import-feasibility-20261229.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Update WSL and import verified Ubuntu rootfs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'wsl2-import-probe'
+          $install = Join-Path $env:RUNNER_TEMP 'wsl2-zdb-lab'
+          New-Item -ItemType Directory -Force -Path $out,$install | Out-Null
+
+          wsl --update --web-download *> (Join-Path $out 'wsl-update.log')
+          if ($LASTEXITCODE -ne 0) { throw "wsl update failed: $LASTEXITCODE" }
+          wsl --shutdown
+          wsl --status *> (Join-Path $out 'wsl-status-after-update.txt')
+
+          $base = 'https://cloud-images.ubuntu.com/wsl/jammy/current'
+          $imageName = 'ubuntu-jammy-wsl-amd64-ubuntu22.04lts.rootfs.tar.gz'
+          Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS" -OutFile (Join-Path $out 'SHA256SUMS.ubuntu')
+          Invoke-WebRequest -UseBasicParsing "$base/$imageName" -OutFile (Join-Path $out $imageName)
+          $expected = ((Get-Content (Join-Path $out 'SHA256SUMS.ubuntu')) | Where-Object { $_ -match [regex]::Escape($imageName) } | Select-Object -First 1).Split()[0].ToLowerInvariant()
+          if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'Ubuntu checksum not found' }
+          $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $out $imageName)).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Ubuntu checksum mismatch: $actual != $expected" }
+
+          wsl --unregister ZdbWslLab 2>$null | Out-Null
+          wsl --import ZdbWslLab $install (Join-Path $out $imageName) --version 2 *> (Join-Path $out 'wsl-import.log')
+          if ($LASTEXITCODE -ne 0) { throw "wsl import failed: $LASTEXITCODE" }
+          wsl --list --verbose *> (Join-Path $out 'wsl-list-after-import.txt')
+          wsl -d ZdbWslLab -- bash -lc "set -eu; uname -a; id; cat /etc/os-release; ip -4 addr; ip route" *> (Join-Path $out 'wsl-runtime.txt')
+          if ($LASTEXITCODE -ne 0) { throw "wsl runtime failed: $LASTEXITCODE" }
+
+          [ordered]@{
+            schema = 'zdb.windows-wsl2-feasibility/v1'
+            utc = [DateTimeOffset]::UtcNow.ToString('O')
+            expectedImageSha256 = $expected
+            actualImageSha256 = $actual
+            imported = $true
+            runtimeExitCode = $LASTEXITCODE
+          } | ConvertTo-Json | Set-Content (Join-Path $out 'result.json')
+
+          Remove-Item (Join-Path $out $imageName) -Force
+          Get-ChildItem $out -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $($_.Path | Split-Path -Leaf)" } |
+            Set-Content (Join-Path $out 'EVIDENCE_SHA256SUMS.txt')
+          Get-Content (Join-Path $out 'result.json')
+          Get-Content (Join-Path $out 'wsl-list-after-import.txt')
+          Get-Content (Join-Path $out 'wsl-runtime.txt')
+
+      - name: Cleanup WSL distribution
+        if: always()
+        run: |
+          wsl --shutdown 2>$null
+          wsl --unregister ZdbWslLab 2>$null | Out-Null
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-wsl2-import-feasibility-20261229
+          path: ${{ runner.temp }}/wsl2-import-probe/
+          if-no-files-found: warn
+          retention-days: 1

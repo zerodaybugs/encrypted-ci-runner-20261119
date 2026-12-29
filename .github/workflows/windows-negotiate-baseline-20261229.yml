@@ -1,0 +1,164 @@
+name: Windows Negotiate baseline diagnostic
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-negotiate-baseline-20261229.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  negotiate-baseline:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.405
+
+      - name: Build local-only SSPI probe
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'neg-baseline'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+            </PropertyGroup>
+          </Project>
+          '@ | Set-Content (Join-Path $root 'Probe.csproj')
+          @'
+          using System.Buffers.Binary;
+          using System.Net;
+          using System.Net.Security;
+          using System.Net.Sockets;
+          using System.Security.Authentication;
+          using System.Security.Principal;
+          using System.Text.Json;
+
+          static Dictionary<string,string> Parse(string[] args)
+          {
+              var d=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+              for(int i=0;i<args.Length;i+=2) d[args[i].TrimStart('-')]=args[i+1];
+              return d;
+          }
+          static async Task WriteBlob(NetworkStream s, byte[]? blob)
+          {
+              blob ??= Array.Empty<byte>();
+              byte[] h=new byte[4]; BinaryPrimitives.WriteInt32LittleEndian(h,blob.Length);
+              await s.WriteAsync(h); if(blob.Length>0) await s.WriteAsync(blob); await s.FlushAsync();
+          }
+          static async Task<byte[]> ReadBlob(NetworkStream s)
+          {
+              byte[] h=new byte[4]; await s.ReadExactlyAsync(h); int n=BinaryPrimitives.ReadInt32LittleEndian(h);
+              if(n<0 || n>4*1024*1024) throw new InvalidDataException($"bad length {n}");
+              byte[] b=new byte[n]; if(n>0) await s.ReadExactlyAsync(b); return b;
+          }
+          static ProtectionLevel Protection(string text)=>Enum.Parse<ProtectionLevel>(text,true);
+          static object Error(Exception e)=>new { type=e.GetType().FullName, message=e.Message, hresult=$"0x{e.HResult:X8}", chain=Chain(e) };
+          static string[] Chain(Exception e){var a=new List<string>();for(Exception? x=e;x!=null;x=x.InnerException)a.Add(x.GetType().FullName+": "+x.Message);return a.ToArray();}
+          var o=Parse(args); string mode=o["mode"]; string output=o["output"];
+          var result=new Dictionary<string,object?> { ["schema"]="zdb.windows-negotiate-baseline/v1", ["mode"]=mode, ["utc"]=DateTimeOffset.UtcNow.ToString("O"), ["processIdentity"]=WindowsIdentity.GetCurrent().Name, ["machine"]=Environment.MachineName };
+          try
+          {
+              if(mode.Equals("server",StringComparison.OrdinalIgnoreCase))
+              {
+                  int port=int.Parse(o["port"]); string package=o["package"]; var protection=Protection(o["protection"]);
+                  using var listener=new TcpListener(IPAddress.Loopback,port); listener.Start(); File.WriteAllText(o["ready"],JsonSerializer.Serialize(new{ready=true,port,identity=WindowsIdentity.GetCurrent().Name,pid=Environment.ProcessId}));
+                  using TcpClient tcp=await listener.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(30)); using NetworkStream stream=tcp.GetStream();
+                  using var auth=new NegotiateAuthentication(new NegotiateAuthenticationServerOptions{Package=package,Credential=CredentialCache.DefaultNetworkCredentials,RequiredProtectionLevel=protection});
+                  var statuses=new List<string>();
+                  while(true)
+                  {
+                      byte[] incoming=await ReadBlob(stream); byte[]? outgoing=auth.GetOutgoingBlob(incoming,out var status); statuses.Add(status.ToString()); await WriteBlob(stream,outgoing);
+                      if(status==NegotiateAuthenticationStatusCode.Completed || status!=NegotiateAuthenticationStatusCode.ContinueNeeded) break;
+                  }
+                  result["statuses"]=statuses; result["isAuthenticated"]=auth.IsAuthenticated; result["isMutuallyAuthenticated"]=auth.IsMutuallyAuthenticated; result["package"]=auth.Package; result["remoteIdentity"]=auth.RemoteIdentity?.Name; result["protectionLevel"]=auth.ProtectionLevel.ToString(); result["impersonationLevel"]=auth.ImpersonationLevel.ToString();
+              }
+              else
+              {
+                  int port=int.Parse(o["port"]); string package=o["package"]; string target=o["target"]; bool mutual=bool.Parse(o["mutual"]); var protection=Protection(o["protection"]);
+                  using var auth=new NegotiateAuthentication(new NegotiateAuthenticationClientOptions{Package=package,Credential=CredentialCache.DefaultNetworkCredentials,TargetName=target,RequiredProtectionLevel=protection,RequireMutualAuthentication=mutual,AllowedImpersonationLevel=TokenImpersonationLevel.Impersonation});
+                  using var tcp=new TcpClient(); await tcp.ConnectAsync(IPAddress.Loopback,port).WaitAsync(TimeSpan.FromSeconds(20)); using NetworkStream stream=tcp.GetStream();
+                  byte[] incoming=Array.Empty<byte>(); var statuses=new List<string>();
+                  while(true)
+                  {
+                      byte[]? outgoing=auth.GetOutgoingBlob(incoming,out var status); statuses.Add(status.ToString()); await WriteBlob(stream,outgoing); incoming=await ReadBlob(stream);
+                      if(status==NegotiateAuthenticationStatusCode.Completed || status!=NegotiateAuthenticationStatusCode.ContinueNeeded) break;
+                  }
+                  result["statuses"]=statuses; result["isAuthenticated"]=auth.IsAuthenticated; result["isMutuallyAuthenticated"]=auth.IsMutuallyAuthenticated; result["package"]=auth.Package; result["remoteIdentity"]=auth.RemoteIdentity?.Name; result["targetName"]=target; result["requireMutual"]=mutual; result["protectionLevel"]=auth.ProtectionLevel.ToString(); result["impersonationLevel"]=auth.ImpersonationLevel.ToString();
+              }
+              result["success"]=true;
+          }
+          catch(Exception e){result["success"]=false;result["error"]=Error(e);}
+          File.WriteAllText(output,JsonSerializer.Serialize(result,new JsonSerializerOptions{WriteIndented=true})); Console.WriteLine(JsonSerializer.Serialize(result,new JsonSerializerOptions{WriteIndented=true}));
+          return result.TryGetValue("success",out var ok) && ok is true ? 0 : 20;
+          '@ | Set-Content (Join-Path $root 'Program.cs')
+          dotnet publish (Join-Path $root 'Probe.csproj') -c Release -o (Join-Path $root 'out')
+          "PROBE_ROOT=$root" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Run SYSTEM server and ambient client matrix
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:PROBE_ROOT
+          $resultRoot=Join-Path $env:RUNNER_TEMP 'neg-results'
+          New-Item -ItemType Directory -Force -Path $resultRoot | Out-Null
+          $dotnet=(Get-Command dotnet.exe).Source
+          $dll=Join-Path $root 'out/Probe.dll'
+          $machine=$env:COMPUTERNAME
+          $rows=[Collections.Generic.List[object]]::new()
+          $cases=@(
+            @{package='Negotiate';target="host/$machine";mutual=$true;protection='EncryptAndSign'},
+            @{package='Negotiate';target="host/$machine";mutual=$false;protection='EncryptAndSign'},
+            @{package='Negotiate';target="HTTP/$machine";mutual=$true;protection='EncryptAndSign'},
+            @{package='Negotiate';target="HTTP/$machine";mutual=$false;protection='EncryptAndSign'},
+            @{package='NTLM';target="host/$machine";mutual=$true;protection='EncryptAndSign'},
+            @{package='NTLM';target="host/$machine";mutual=$false;protection='EncryptAndSign'},
+            @{package='Negotiate';target="host/$machine";mutual=$false;protection='Sign'},
+            @{package='Negotiate';target="host/$machine";mutual=$false;protection='None'}
+          )
+          $index=0
+          foreach($case in $cases)
+          {
+            $index++; $row=Join-Path $resultRoot ("row-{0:D2}" -f $index); New-Item -ItemType Directory -Force -Path $row|Out-Null
+            $port=35000+$index; $ready=Join-Path $row 'ready.json'; $serverOut=Join-Path $row 'server.json'; $clientOut=Join-Path $row 'client.json'; $taskName='ZdbNeg-'+[Guid]::NewGuid().ToString('N')
+            $serverArgs=@('exec',$dll,'--mode','server','--port',"$port",'--package',$case.package,'--protection',$case.protection,'--ready',$ready,'--output',$serverOut)
+            $argString=($serverArgs|ForEach-Object{'"'+([string]$_).Replace('"','\"')+'"'})-join' '
+            $action=New-ScheduledTaskAction -Execute $dotnet -Argument $argString
+            $principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force|Out-Null
+            try
+            {
+              Start-ScheduledTask -TaskName $taskName
+              $deadline=[DateTimeOffset]::UtcNow.AddSeconds(30); while([DateTimeOffset]::UtcNow-lt$deadline-and-not(Test-Path$ready)){Start-Sleep -Milliseconds 200}
+              if(-not(Test-Path$ready)){throw 'server readiness timeout'}
+              & $dotnet exec $dll --mode client --port "$port" --package $case.package --target $case.target --mutual $case.mutual.ToString().ToLowerInvariant() --protection $case.protection --output $clientOut *> (Join-Path $row 'client-console.log')
+              $clientRc=$LASTEXITCODE
+              $deadline=[DateTimeOffset]::UtcNow.AddSeconds(10); while([DateTimeOffset]::UtcNow-lt$deadline-and-not(Test-Path$serverOut)){Start-Sleep -Milliseconds 200}
+              $client=if(Test-Path$clientOut){Get-Content$clientOut-Raw|ConvertFrom-Json}else{$null}; $server=if(Test-Path$serverOut){Get-Content$serverOut-Raw|ConvertFrom-Json}else{$null}
+              $rows.Add([pscustomobject]@{package=$case.package;target=$case.target;mutual=$case.mutual;protection=$case.protection;clientRc=$clientRc;client=$client;server=$server})
+            }
+            finally{Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue;Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue}
+          }
+          $rows|ConvertTo-Json -Depth 20|Set-Content(Join-Path$resultRoot'matrix.json')
+          [ordered]@{schema='zdb.windows-negotiate-baseline-summary/v1';runnerIdentity=[Security.Principal.WindowsIdentity]::GetCurrent().Name;machine=$machine;rows=$rows;authenticatedRows=@($rows|Where-Object{$_.client.isAuthenticated-and$_.server.isAuthenticated}).Count;mutualRows=@($rows|Where-Object{$_.client.isMutuallyAuthenticated-and$_.server.isMutuallyAuthenticated}).Count;wsl=(wsl.exe --status 2>&1|Out-String);docker=(docker version 2>&1|Out-String)}|ConvertTo-Json -Depth 30|Set-Content(Join-Path$resultRoot'summary.json')
+          Get-Content(Join-Path$resultRoot'summary.json')
+
+      - name: Upload diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-negotiate-baseline-20261229
+          path: ${{ runner.temp }}/neg-results/
+          if-no-files-found: error
+          retention-days: 1

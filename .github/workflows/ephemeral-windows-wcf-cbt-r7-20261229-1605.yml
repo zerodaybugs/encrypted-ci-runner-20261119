@@ -1,4 +1,4 @@
-name: One-shot encrypted Windows WCF CBT clean-room r7e
+name: One-shot encrypted Windows WCF CBT clean-room r7f
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: wcf-https-cbt-win-r7e-20261229-k
+  group: wcf-https-cbt-win-r7f-20261229-l
   cancel-in-progress: false
 
 jobs:
@@ -18,7 +18,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     env:
-      EXCHANGE_ID: wcf-https-cbt-win-r7e-20261229-k
+      EXCHANGE_ID: wcf-https-cbt-win-r7f-20261229-l
     defaults:
       run:
         shell: pwsh
@@ -39,7 +39,7 @@ jobs:
           openssl pkey -in (Join-Path $w 'private.pem') -pubout -out (Join-Path 'exchange' "$env:EXCHANGE_ID-public.pem"); if($LASTEXITCODE){throw 'pubkey'}
           (Get-FileHash -Algorithm SHA256 (Join-Path 'exchange' "$env:EXCHANGE_ID-public.pem")).Hash.ToLowerInvariant()|Set-Content (Join-Path 'exchange' "$env:EXCHANGE_ID-public.sha256")
           git config user.name 'Ephemeral WCF exchange'; git config user.email '80965714+zerodaybugs@users.noreply.github.com'
-          git add "exchange/$env:EXCHANGE_ID-public.pem" "exchange/$env:EXCHANGE_ID-public.sha256"; git commit -m 'ci: publish WCF r7e public key'
+          git add "exchange/$env:EXCHANGE_ID-public.pem" "exchange/$env:EXCHANGE_ID-public.sha256"; git commit -m 'ci: publish WCF r7f public key'
           for($i=1;$i-le8;$i++){git pull --rebase origin main;git push origin HEAD:main;if($LASTEXITCODE-eq0){break};if($i-eq8){throw 'push key'};Start-Sleep 2}
           "EXCHANGE_WORK=$w"|Out-File $env:GITHUB_ENV -Append
 

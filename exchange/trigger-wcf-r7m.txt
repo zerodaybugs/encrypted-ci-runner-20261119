@@ -1,0 +1,4 @@
+triggered_utc=2026-12-29T20:53:00Z
+lane=wcf-https-windows-message-cbt
+identity=official-uri-only
+mode=encrypted-local-synthetic

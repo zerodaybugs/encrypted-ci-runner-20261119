@@ -1,0 +1,25 @@
+name: Windows process-container capability probe
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-container-capability-20261229.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Verify Docker and isolated Windows container
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          docker version
+          docker info
+          docker images --digests
+          docker run --rm --isolation=process mcr.microsoft.com/windows/servercore:ltsc2022 cmd /c "ver & whoami & hostname & ipconfig"
+          if($LASTEXITCODE -ne 0){throw "Windows process-container probe failed rc=$LASTEXITCODE"}

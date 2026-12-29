@@ -1,0 +1,114 @@
+name: Linux Kerberos ASP.NET CBT semantics
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/wcf-kerberos-cbt-semantics-20261229.yml
+      - diagnostics/wcf-kerberos-lab/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kerberos-cbt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Build bounded local images
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker build -t zdb-wcf-kdc:20261229 diagnostics/wcf-kerberos-lab/kdc
+          docker build -t zdb-wcf-kerberos-app:20261229 diagnostics/wcf-kerberos-lab/app
+
+      - name: Run disposable realm and CBT matrix
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shared="$RUNNER_TEMP/wcf-kerberos-shared"
+          results="$RUNNER_TEMP/wcf-kerberos-results"
+          mkdir -p "$shared" "$results"
+          chmod 0777 "$shared" "$results"
+          docker network create --subnet 172.29.0.0/24 zdb-wcf-kerberos-net
+          docker run -d --name zdb-wcf-kdc \
+            --network zdb-wcf-kerberos-net \
+            --ip 172.29.0.10 \
+            --hostname kdc.linux.contoso.com \
+            --network-alias kdc.linux.contoso.com \
+            -v "$shared:/shared" \
+            zdb-wcf-kdc:20261229
+          for attempt in $(seq 1 120); do
+            [[ -s "$shared/ready.json" && -s "$shared/target.keytab" ]] && break
+            if ! docker ps --format '{{.Names}}' | grep -qx zdb-wcf-kdc; then
+              docker logs zdb-wcf-kdc
+              exit 5
+            fi
+            sleep 1
+            [[ "$attempt" != 120 ]]
+          done
+          cp "$shared/ready.json" "$results/kdc-ready-before-app.json"
+          set +e
+          docker run --name zdb-wcf-kerberos-app \
+            --network zdb-wcf-kerberos-net \
+            --hostname client.linux.contoso.com \
+            --add-host target.linux.contoso.com:127.0.0.1 \
+            --add-host front.linux.contoso.com:127.0.0.1 \
+            -v "$shared:/shared:ro" \
+            -v "$results:/results" \
+            zdb-wcf-kerberos-app:20261229
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > "$results/container-exit-code.txt"
+          docker logs zdb-wcf-kdc > "$results/kdc.log" 2>&1 || true
+          docker inspect zdb-wcf-kdc > "$results/kdc-inspect.json" || true
+          docker inspect zdb-wcf-kerberos-app > "$results/app-inspect.json" || true
+          docker images --digests zdb-wcf-kdc zdb-wcf-kerberos-app > "$results/images.txt"
+          echo "RESULT_ROOT=$results" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Verify and summarize evidence
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          results="${RESULT_ROOT:-$RUNNER_TEMP/wcf-kerberos-results}"
+          mkdir -p "$results"
+          if [[ -f "$results/summary.json" ]]; then
+            python3 - <<'PY'
+          import json,os,pathlib
+          root=pathlib.Path(os.environ.get('RESULT_ROOT',pathlib.Path(os.environ['RUNNER_TEMP'])/'wcf-kerberos-results'))
+          data=json.loads((root/'summary.json').read_text())
+          rows=data.get('rows',[])
+          compact={
+            'schema':data.get('schema'),
+            'runtime':data.get('runtime'),
+            'os':data.get('os'),
+            'distinctCertificates':data.get('distinctCertificates'),
+            'protectedCount':data.get('protectedCount'),
+            'rows':rows,
+          }
+          (root/'compact-summary.json').write_text(json.dumps(compact,indent=2,sort_keys=True)+'\n')
+          print(json.dumps(compact,indent=2,sort_keys=True))
+          PY
+          fi
+          (cd "$results" && find . -type f ! -name SHA256SUMS.txt -printf '%P\0' | sort -z | xargs -0 sha256sum) > "$results/SHA256SUMS.txt"
+
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f zdb-wcf-kerberos-app zdb-wcf-kdc 2>/dev/null || true
+          docker network rm zdb-wcf-kerberos-net 2>/dev/null || true
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wcf-kerberos-cbt-semantics-20261229
+          path: ${{ runner.temp }}/wcf-kerberos-results/
+          if-no-files-found: error
+          retention-days: 1

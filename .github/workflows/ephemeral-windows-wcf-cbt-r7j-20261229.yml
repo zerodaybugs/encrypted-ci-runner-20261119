@@ -1,0 +1,196 @@
+name: One-shot encrypted Windows WCF CBT clean-room r7j
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ephemeral-windows-wcf-cbt-r7j-20261229.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wcf-https-cbt-win-r7j-20261229-p
+  cancel-in-progress: false
+
+jobs:
+  windows-cleanroom:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      EXCHANGE_ID: wcf-https-cbt-win-r7j-20261229-p
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Publish ephemeral RSA key
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP $env:EXCHANGE_ID
+          New-Item -ItemType Directory -Force -Path $work,'exchange' | Out-Null
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out (Join-Path $work 'private.pem')
+          if($LASTEXITCODE){throw 'key generation failed'}
+          openssl pkey -in (Join-Path $work 'private.pem') -pubout -out (Join-Path 'exchange' "$env:EXCHANGE_ID-public.pem")
+          if($LASTEXITCODE){throw 'public-key generation failed'}
+          (Get-FileHash -Algorithm SHA256 (Join-Path 'exchange' "$env:EXCHANGE_ID-public.pem")).Hash.ToLowerInvariant() | Set-Content (Join-Path 'exchange' "$env:EXCHANGE_ID-public.sha256")
+          git config user.name 'Ephemeral WCF exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "exchange/$env:EXCHANGE_ID-public.pem" "exchange/$env:EXCHANGE_ID-public.sha256"
+          git commit -m 'ci: publish WCF r7j public key'
+          for($i=1;$i-le8;$i++){
+            git pull --rebase origin main
+            git push origin HEAD:main
+            if($LASTEXITCODE-eq0){break}
+            if($i-eq8){throw 'public-key push failed'}
+            Start-Sleep 2
+          }
+          "EXCHANGE_WORK=$work" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Receive authenticated encrypted payload
+        run: |
+          $ErrorActionPreference='Stop'
+          $prefix="exchange/$env:EXCHANGE_ID"
+          $found=$false
+          for($i=0;$i-lt720;$i++){
+            git fetch --quiet origin main
+            git cat-file -e "origin/main:$prefix-payload-url.txt" 2>$null
+            $hasUrl=$LASTEXITCODE-eq0
+            git cat-file -e "origin/main:$prefix-payload-channel.sha256" 2>$null
+            $hasHash=$LASTEXITCODE-eq0
+            if($hasUrl-and$hasHash){$found=$true;break}
+            Start-Sleep 5
+          }
+          if(-not$found){throw 'payload descriptor timeout'}
+          $url=((git show "origin/main:$prefix-payload-url.txt")-join'').Trim()
+          $expected=((git show "origin/main:$prefix-payload-channel.sha256")-join'').Trim().ToLowerInvariant()
+          if($url-notmatch'^https://tmpfiles\.org/dl/'-or$expected-notmatch'^[0-9a-f]{64}$'){throw 'invalid payload descriptor'}
+          $bundle=Join-Path $env:EXCHANGE_WORK 'payload-channel.zip'
+          Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $bundle -MaximumRedirection 5
+          if((Get-FileHash -Algorithm SHA256 $bundle).Hash.ToLowerInvariant()-ne$expected){throw 'payload-channel digest mismatch'}
+          $channel=Join-Path $env:EXCHANGE_WORK 'channel'
+          Expand-Archive $bundle $channel -Force
+          $required=@('payload-key.enc.b64','payload.iv.b64','payload.enc','payload.hmac')
+          foreach($name in $required){if(-not(Test-Path(Join-Path $channel $name))){throw "missing channel member $name"}}
+          if(@(Get-ChildItem $channel -File|Where-Object Name -notin $required).Count-ne0){throw 'unexpected channel member'}
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'key.enc'),[Convert]::FromBase64String((Get-Content -Raw (Join-Path $channel 'payload-key.enc.b64')).Trim()))
+          openssl pkeyutl -decrypt -inkey (Join-Path $env:EXCHANGE_WORK 'private.pem') -in (Join-Path $env:EXCHANGE_WORK 'key.enc') -out (Join-Path $env:EXCHANGE_WORK 'key.bin') -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256
+          if($LASTEXITCODE){throw 'key decryption failed'}
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'iv.bin'),[Convert]::FromBase64String((Get-Content -Raw (Join-Path $channel 'payload.iv.b64')).Trim()))
+          @'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); c=p/'channel'
+          k=(p/'key.bin').read_bytes(); iv=(p/'iv.bin').read_bytes(); ct=(c/'payload.enc').read_bytes(); expected=(c/'payload.hmac').read_text().strip()
+          if len(k)!=64 or not hmac.compare_digest(expected,hmac.new(k[32:],iv+ct,hashlib.sha256).hexdigest()): raise SystemExit('payload HMAC failed')
+          (p/'aes.hex').write_text(k[:32].hex()); (p/'iv.hex').write_text(iv.hex())
+          '@ | python -
+          if($LASTEXITCODE){throw 'payload authentication failed'}
+          openssl enc -d -aes-256-cbc -K (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'aes.hex')) -iv (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'iv.hex')) -in (Join-Path $channel 'payload.enc') -out (Join-Path $env:EXCHANGE_WORK 'payload.zip')
+          if($LASTEXITCODE){throw 'payload decryption failed'}
+          $payloadHash=(Get-FileHash -Algorithm SHA256 (Join-Path $env:EXCHANGE_WORK 'payload.zip')).Hash.ToLowerInvariant()
+          if($payloadHash-ne'8c1d8a988c72c6c37514295e42430d5e614e9249c159a4b86290769b3dd32770'){throw 'unexpected payload generation'}
+          @'
+          import hashlib,os,pathlib,re,zipfile
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); root=p/'payload'; root.mkdir()
+          with zipfile.ZipFile(p/'payload.zip') as archive:
+              infos=archive.infolist(); seen=set(); total=sum(i.file_size for i in infos)
+              if len(infos)>1000 or total>70*1024*1024: raise SystemExit('payload limits')
+              for item in infos:
+                  path=pathlib.PurePosixPath(item.filename)
+                  if path.is_absolute() or '..' in path.parts or '\\' in item.filename or item.filename in seen: raise SystemExit('unsafe payload path')
+                  seen.add(item.filename)
+              archive.extractall(root)
+          manifest=root/'PAYLOAD_SHA256SUMS.txt'; pattern=re.compile(r'^([0-9a-f]{64})  (.+)$'); entries={}
+          for line in manifest.read_text().splitlines():
+              match=pattern.fullmatch(line)
+              if not match: raise SystemExit('bad payload manifest')
+              digest,name=match.groups(); path=pathlib.PurePosixPath(name)
+              if path.is_absolute() or '..' in path.parts or name in entries: raise SystemExit('bad manifest path')
+              entries[name]=digest
+          actual={x.relative_to(root).as_posix() for x in root.rglob('*') if x.is_file() and x!=manifest}
+          if set(entries)!=actual: raise SystemExit('payload manifest coverage')
+          for name,digest in entries.items():
+              if hashlib.sha256((root/name).read_bytes()).hexdigest()!=digest: raise SystemExit('payload digest '+name)
+          '@ | python -
+          if($LASTEXITCODE){throw 'payload verification failed'}
+
+      - name: Parse all PowerShell scripts
+        run: |
+          $ErrorActionPreference='Stop'
+          $allErrors=[Collections.Generic.List[string]]::new()
+          foreach($script in Get-ChildItem (Join-Path $env:EXCHANGE_WORK 'payload') -Recurse -File -Filter '*.ps1'){
+            $tokens=$null;$errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName,[ref]$tokens,[ref]$errors)
+            foreach($error in @($errors)){$allErrors.Add("$($script.Name):$($error.Extent.StartLineNumber):$($error.Message)")}
+          }
+          if($allErrors.Count-ne0){$allErrors|Write-Error;throw 'PowerShell AST parse failed'}
+
+      - name: Run bounded Windows matrix
+        run: |
+          $ErrorActionPreference='Continue'
+          $resultRoot=Join-Path $env:RUNNER_TEMP 'wcf-results'
+          New-Item -ItemType Directory -Force -Path $resultRoot | Out-Null
+          [ordered]@{schema='zdb.wcf-r7j-payload-receipt/v1';payloadZipSha256=(Get-FileHash -Algorithm SHA256 (Join-Path $env:EXCHANGE_WORK 'payload.zip')).Hash.ToLowerInvariant();payloadManifestSha256=(Get-FileHash -Algorithm SHA256 (Join-Path $env:EXCHANGE_WORK 'payload/PAYLOAD_SHA256SUMS.txt')).Hash.ToLowerInvariant()} | ConvertTo-Json | Set-Content (Join-Path $resultRoot 'payload-receipt.json')
+          & pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $env:EXCHANGE_WORK 'payload/run-matrix.ps1') -ResultRoot $resultRoot *> (Join-Path $resultRoot 'runner.log')
+          $rc=$LASTEXITCODE
+          "$rc" | Set-Content (Join-Path $resultRoot 'PAYLOAD_EXIT_CODE.txt')
+          $env:RESULT_ROOT=$resultRoot
+          $ErrorActionPreference='Stop'
+          Get-ChildItem $resultRoot -Recurse -File | Where-Object Name -ne 'RESULTS_SHA256SUMS.txt' | Sort-Object FullName | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+            $relative=[IO.Path]::GetRelativePath($resultRoot,$_.Path).Replace('\','/')
+            "$($_.Hash.ToLowerInvariant())  $relative"
+          } | Set-Content (Join-Path $resultRoot 'RESULTS_SHA256SUMS.txt')
+          "RESULT_ROOT=$resultRoot" | Out-File $env:GITHUB_ENV -Append
+          "PAYLOAD_RC=$rc" | Out-File $env:GITHUB_ENV -Append
+          exit 0
+
+      - name: Encrypt all evidence
+        if: always()
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'ciphertext'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          if(-not$env:RESULT_ROOT){$env:RESULT_ROOT=Join-Path $env:RUNNER_TEMP 'wcf-results';New-Item -ItemType Directory -Force -Path $env:RESULT_ROOT|Out-Null;'255'|Set-Content(Join-Path $env:RESULT_ROOT 'PAYLOAD_EXIT_CODE.txt')}
+          Compress-Archive -Path (Join-Path $env:RESULT_ROOT '*') -DestinationPath (Join-Path $env:EXCHANGE_WORK 'results.zip') -Force
+          $iv=New-Object byte[] 16
+          [Security.Cryptography.RandomNumberGenerator]::Fill($iv)
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'out.iv'),$iv)
+          @'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); k=(p/'key.bin').read_bytes()
+          (p/'out.aes').write_text(hmac.new(k,b'wcf-r7j-output-encryption',hashlib.sha256).hexdigest())
+          (p/'out.mac').write_bytes(hmac.new(k,b'wcf-r7j-output-authentication',hashlib.sha256).digest())
+          (p/'out.ivhex').write_text((p/'out.iv').read_bytes().hex())
+          '@ | python -
+          openssl enc -aes-256-cbc -K (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'out.aes')) -iv (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'out.ivhex')) -in (Join-Path $env:EXCHANGE_WORK 'results.zip') -out (Join-Path $out 'results.enc')
+          if($LASTEXITCODE){throw 'result encryption failed'}
+          @'
+          import base64,hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); out=pathlib.Path(os.environ['RUNNER_TEMP'])/'ciphertext'
+          iv=(p/'out.iv').read_bytes(); ct=(out/'results.enc').read_bytes(); key=(p/'out.mac').read_bytes()
+          (out/'results.hmac').write_text(hmac.new(key,iv+ct,hashlib.sha256).hexdigest())
+          (out/'results.iv.b64').write_text(base64.b64encode(iv).decode())
+          '@ | python -
+          Get-ChildItem $out -File|Sort-Object Name|Get-FileHash -Algorithm SHA256|ForEach-Object{"$($_.Hash.ToLowerInvariant())  $($_.Path|Split-Path -Leaf)"}|Set-Content(Join-Path $out 'SHA256SUMS.txt')
+          Remove-Item $env:RESULT_ROOT -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item $env:EXCHANGE_WORK -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Upload ciphertext evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wcf-r7j-encrypted-results
+          path: ${{ runner.temp }}/ciphertext/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce matrix
+        if: always()
+        run: if ($env:PAYLOAD_RC -ne '0') { throw "matrix rc=$env:PAYLOAD_RC" }

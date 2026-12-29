@@ -1,3 +1,4 @@
+# Explicit second commit triggers the newly registered workflow.
 name: One-shot encrypted Windows WCF CBT clean-room r9
 
 on:

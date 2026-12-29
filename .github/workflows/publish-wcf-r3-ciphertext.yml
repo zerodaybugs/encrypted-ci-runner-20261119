@@ -1,0 +1,46 @@
+name: Publish WCF r3 ciphertext artifact
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-wcf-r3-ciphertext.yml, exchange/publish-wcf-r3-trigger.txt]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { fetch-depth: 0 }
+      - name: Download prior ciphertext artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/r3-ciphertext
+          mkdir -p /tmp/r3-ciphertext
+          gh run download 52441662090 -n wcf-r3-encrypted-results -D /tmp/r3-ciphertext
+          find /tmp/r3-ciphertext -maxdepth 2 -type f -printf '%P %s\n' | sort
+      - name: Commit ciphertext only
+        run: |
+          set -euo pipefail
+          dst=exchange/wcf-https-cbt-win-r3-20261229-c-results
+          rm -rf "$dst"
+          mkdir -p "$dst"
+          cp /tmp/r3-ciphertext/* "$dst/"
+          sha256sum "$dst"/* > "$dst/outer-sha256sums.txt"
+          git config user.name 'Ciphertext artifact publisher'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "$dst"
+          git commit -m 'ci: publish WCF r3 ciphertext failure artifact'
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin main
+            git push origin HEAD:main && exit 0
+            sleep 2
+          done
+          exit 1

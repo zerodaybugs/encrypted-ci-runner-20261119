@@ -1,0 +1,220 @@
+name: WCF direct Extended Protection baseline
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/wcf-direct-policy-baseline-20261229.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wcf-direct-baseline:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.405
+
+      - name: Build .NET Framework ServiceHost and WCF Client 10.1.0
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'wcf-direct-baseline'
+          $server=Join-Path $root 'server'
+          $client=Join-Path $root 'client'
+          New-Item -ItemType Directory -Force -Path $server,$client | Out-Null
+          @'
+          using System;
+          using System.Collections.Generic;
+          using System.IO;
+          using System.Security.Authentication.ExtendedProtection;
+          using System.ServiceModel;
+          using System.ServiceModel.Description;
+          using System.Threading;
+
+          [ServiceContract]
+          public interface IProbeService
+          {
+              [OperationContract]
+              string Execute(string nonce);
+          }
+
+          [ServiceBehavior(InstanceContextMode=InstanceContextMode.PerCall,ConcurrencyMode=ConcurrencyMode.Multiple)]
+          public sealed class ProbeService : IProbeService
+          {
+              public static string ResultRoot;
+              public string Execute(string nonce)
+              {
+                  ServiceSecurityContext context=ServiceSecurityContext.Current;
+                  string primary=context==null||context.PrimaryIdentity==null?"":context.PrimaryIdentity.Name;
+                  string windows=context==null||context.WindowsIdentity==null?"":context.WindowsIdentity.Name;
+                  string receipt="EXECUTED;PRIMARY="+primary+";WINDOWS="+windows+";NONCE="+nonce+";UTC="+DateTimeOffset.UtcNow.ToString("O");
+                  File.AppendAllText(Path.Combine(ResultRoot,"receipts.log"),receipt+Environment.NewLine);
+                  return receipt;
+              }
+          }
+
+          public static class Program
+          {
+              static Dictionary<string,string> Parse(string[] args){var d=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);for(int i=0;i<args.Length;i+=2)d[args[i].Substring(2)]=args[i+1];return d;}
+              public static int Main(string[] args)
+              {
+                  string resultRoot=null;
+                  try
+                  {
+                      var o=Parse(args); string url=o["url"]; resultRoot=o["result-root"]; string stop=o["stop-file"]; var policy=(PolicyEnforcement)Enum.Parse(typeof(PolicyEnforcement),o["policy"],true);
+                      Directory.CreateDirectory(resultRoot); ProbeService.ResultRoot=resultRoot;
+                      var binding=new WSHttpBinding(SecurityMode.TransportWithMessageCredential);
+                      binding.OpenTimeout=TimeSpan.FromSeconds(20); binding.CloseTimeout=TimeSpan.FromSeconds(15); binding.SendTimeout=TimeSpan.FromSeconds(30); binding.ReceiveTimeout=TimeSpan.FromMinutes(2);
+                      binding.Security.Transport.ClientCredentialType=HttpClientCredentialType.None;
+                      binding.Security.Transport.ExtendedProtectionPolicy=new ExtendedProtectionPolicy(policy);
+                      binding.Security.Message.ClientCredentialType=MessageCredentialType.Windows;
+                      binding.Security.Message.EstablishSecurityContext=false;
+                      using(var host=new ServiceHost(typeof(ProbeService),new Uri(url)))
+                      {
+                          host.AddServiceEndpoint(typeof(IProbeService),binding,"");
+                          var debug=host.Description.Behaviors.Find<ServiceDebugBehavior>(); if(debug==null){debug=new ServiceDebugBehavior();host.Description.Behaviors.Add(debug);} debug.IncludeExceptionDetailInFaults=true;
+                          host.Open(); File.WriteAllText(Path.Combine(resultRoot,"ready.txt"),"READY=1\nPID="+System.Diagnostics.Process.GetCurrentProcess().Id+"\nIDENTITY="+System.Security.Principal.WindowsIdentity.GetCurrent().Name+"\nPOLICY="+policy+"\nSTATE="+host.State);
+                          while(!File.Exists(stop)){if(host.State==CommunicationState.Faulted)throw new InvalidOperationException("host faulted");Thread.Sleep(200);} host.Close(TimeSpan.FromSeconds(15));
+                      }
+                      return 0;
+                  }
+                  catch(Exception e){try{if(resultRoot!=null){Directory.CreateDirectory(resultRoot);File.WriteAllText(Path.Combine(resultRoot,"server-fatal.txt"),e.ToString());}}catch{}Console.Error.WriteLine(e);return 1;}
+              }
+          }
+          '@ | Set-Content (Join-Path $server 'Server.cs')
+          $framework='C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
+          & (Join-Path $framework 'csc.exe') /nologo /target:exe /out:(Join-Path $server 'WcfServer.exe') /reference:System.ServiceModel.dll /reference:System.IdentityModel.dll /reference:System.Runtime.Serialization.dll (Join-Path $server 'Server.cs')
+          if($LASTEXITCODE){throw 'server compile failed'}
+          @'
+          <?xml version="1.0" encoding="utf-8" ?>
+          <configuration>
+            <startup useLegacyV2RuntimeActivationPolicy="true"><supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.8.1" /></startup>
+            <system.serviceModel><diagnostics wmiProviderEnabled="false"><messageLogging logEntireMessage="true" logMalformedMessages="true" logMessagesAtServiceLevel="true" logMessagesAtTransportLevel="true" maxMessagesToLog="1000" maxSizeOfMessageToLog="1048576" /></diagnostics></system.serviceModel>
+            <system.diagnostics>
+              <sources>
+                <source name="System.ServiceModel" switchValue="Verbose,ActivityTracing" propagateActivity="true"><listeners><add name="trace" type="System.Diagnostics.XmlWriterTraceListener" initializeData="server.svclog" /></listeners></source>
+                <source name="System.ServiceModel.MessageLogging" switchValue="Verbose,ActivityTracing"><listeners><add name="messages" type="System.Diagnostics.XmlWriterTraceListener" initializeData="messages.svclog" /></listeners></source>
+              </sources>
+              <trace autoflush="true" />
+            </system.diagnostics>
+          </configuration>
+          '@ | Set-Content (Join-Path $server 'WcfServer.exe.config')
+
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+            <ItemGroup><PackageReference Include="System.ServiceModel.Http" Version="10.1.0" /></ItemGroup>
+          </Project>
+          '@ | Set-Content (Join-Path $client 'Client.csproj')
+          @'
+          using System.Security.Cryptography;
+          using System.Security.Principal;
+          using System.ServiceModel;
+          using System.Text.Json;
+
+          [ServiceContract]
+          public interface IProbeService
+          {
+              [OperationContract]
+              string Execute(string nonce);
+          }
+
+          static Dictionary<string,string> Parse(string[] args){var d=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);for(int i=0;i<args.Length;i+=2)d[args[i].TrimStart('-')]=args[i+1];return d;}
+          static string[] Chain(Exception e){var a=new List<string>();for(Exception? x=e;x!=null;x=x.InnerException)a.Add(x.GetType().FullName+": "+x.Message);return a.ToArray();}
+          var o=Parse(args); string output=o["output"]; var result=new Dictionary<string,object?>{{"schema","zdb.wcf-direct-policy-client/v1"},{"utc",DateTimeOffset.UtcNow.ToString("O")},{"identity",WindowsIdentity.GetCurrent().Name},{"url",o["url"]}};
+          ChannelFactory<IProbeService>? factory=null; IClientChannel? channel=null;
+          try
+          {
+              var binding=new WSHttpBinding(SecurityMode.TransportWithMessageCredential){OpenTimeout=TimeSpan.FromSeconds(20),CloseTimeout=TimeSpan.FromSeconds(15),SendTimeout=TimeSpan.FromSeconds(30),ReceiveTimeout=TimeSpan.FromSeconds(30)};
+              binding.Security.Transport.ClientCredentialType=HttpClientCredentialType.None;
+              binding.Security.Message.ClientCredentialType=MessageCredentialType.Windows;
+              binding.Security.Message.EstablishSecurityContext=false;
+              var address=new EndpointAddress(o["url"]);
+              factory=new ChannelFactory<IProbeService>(binding,address);
+              IProbeService proxy=factory.CreateChannel(); channel=(IClientChannel)proxy; channel.Open(); string receipt=proxy.Execute(o["nonce"]);
+              result["success"]=true;result["receipt"]=receipt;result["state"]=channel.State.ToString();
+              result["assemblies"]=AppDomain.CurrentDomain.GetAssemblies().Where(a=>a.GetName().Name?.StartsWith("System.ServiceModel",StringComparison.Ordinal)==true).Select(a=>new{name=a.GetName().Name,version=a.GetName().Version?.ToString(),location=a.Location,sha256=File.Exists(a.Location)?Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(a.Location))).ToLowerInvariant():null}).ToArray();
+              channel.Close();factory.Close();channel=null;factory=null;
+          }
+          catch(Exception e){try{channel?.Abort();}catch{}try{factory?.Abort();}catch{}result["success"]=false;result["error"]=new{type=e.GetType().FullName,message=e.Message,hresult=$"0x{e.HResult:X8}",chain=Chain(e)};}
+          string json=JsonSerializer.Serialize(result,new JsonSerializerOptions{WriteIndented=true});File.WriteAllText(output,json);Console.WriteLine(json);return result["success"] is true?0:20;
+          '@ | Set-Content (Join-Path $client 'Program.cs')
+          dotnet publish (Join-Path $client 'Client.csproj') -c Release -o (Join-Path $client 'out')
+          "WCF_BASELINE_ROOT=$root" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Configure disposable HTTPS certificate
+        id: cert
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:WCF_BASELINE_ROOT
+          $machine=$env:COMPUTERNAME
+          $ca=New-SelfSignedCertificate -Type Custom -Subject 'CN=ZDB WCF Direct Root' -CertStoreLocation 'Cert:\LocalMachine\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -KeyUsage CertSign,CRLSign,DigitalSignature -NotAfter (Get-Date).AddDays(2) -TextExtension @('2.5.29.19={critical}{text}ca=TRUE&pathlength=0')
+          $cert=New-SelfSignedCertificate -Type Custom -Subject "CN=$machine" -DnsName @($machine,'localhost') -Signer $ca -CertStoreLocation 'Cert:\LocalMachine\My' -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -KeyExportPolicy Exportable -KeyUsage DigitalSignature,KeyEncipherment -NotAfter (Get-Date).AddDays(1) -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.1')
+          $cer=Join-Path $root 'root.cer';Export-Certificate -Cert $ca -FilePath $cer|Out-Null;Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\Root'|Out-Null
+          netsh http delete sslcert ipport=0.0.0.0:8443 2>$null|Out-Null
+          netsh http delete urlacl url=https://+:8443/wcf/ 2>$null|Out-Null
+          netsh http add urlacl url=https://+:8443/wcf/ user=Everyone|Out-Null
+          netsh http add sslcert ipport=0.0.0.0:8443 certhash=$($cert.Thumbprint) appid='{98B843C1-2BDC-4C02-B620-7A73DC7F4A02}' certstorename=MY|Out-Null
+          "ca=$($ca.Thumbprint)"|Out-File $env:GITHUB_OUTPUT -Append
+          "leaf=$($cert.Thumbprint)"|Out-File $env:GITHUB_OUTPUT -Append
+
+      - name: Run direct policy matrix
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=$env:WCF_BASELINE_ROOT
+          $serverSource=Join-Path $root 'server'
+          $clientDll=Join-Path $root 'client/out/Client.dll'
+          $dotnet=(Get-Command dotnet.exe).Source
+          $url="https://$env:COMPUTERNAME`:8443/wcf/"
+          $resultRoot=Join-Path $env:RUNNER_TEMP 'wcf-direct-results'
+          New-Item -ItemType Directory -Force -Path $resultRoot|Out-Null
+          $rows=[Collections.Generic.List[object]]::new()
+          foreach($policy in @('Never','WhenSupported','Always'))
+          {
+            $row=Join-Path $resultRoot $policy;New-Item -ItemType Directory -Force -Path $row|Out-Null
+            Copy-Item (Join-Path $serverSource 'WcfServer.exe') $row
+            Copy-Item (Join-Path $serverSource 'WcfServer.exe.config') $row
+            & icacls.exe $row /grant 'SYSTEM:(OI)(CI)F' /T /C|Out-Null
+            $stop=Join-Path $row 'server.stop';$ready=Join-Path $row 'ready.txt';$task='ZdbWcfDirect-'+[Guid]::NewGuid().ToString('N')
+            $args=@('--url',$url,'--policy',$policy,'--result-root',$row,'--stop-file',$stop);$argString=($args|ForEach-Object{'"'+([string]$_).Replace('"','\"')+'"'})-join' '
+            $action=New-ScheduledTaskAction -Execute (Join-Path $row 'WcfServer.exe') -Argument $argString -WorkingDirectory $row
+            $principal=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+            Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Force|Out-Null
+            try
+            {
+              Start-ScheduledTask -TaskName $task;$deadline=[DateTimeOffset]::UtcNow.AddSeconds(30);while([DateTimeOffset]::UtcNow-lt$deadline-and-not(Test-Path$ready)){Start-Sleep -Milliseconds 200};if(-not(Test-Path$ready)){throw 'server readiness timeout'}
+              $out=Join-Path $row 'client.json';$nonce='DIRECT-'+$policy+'-'+[Guid]::NewGuid().ToString('N');$clientArgs=@('exec',$clientDll,'--url',$url,'--nonce',$nonce,'--output',$out);$clientArgString=($clientArgs|ForEach-Object{'"'+([string]$_).Replace('"','\"')+'"'})-join' '
+              $process=Start-Process -FilePath $dotnet -ArgumentList $clientArgString -PassThru -Wait -RedirectStandardOutput (Join-Path $row 'client.stdout.log') -RedirectStandardError (Join-Path $row 'client.stderr.log')
+              $client=if(Test-Path$out){Get-Content$out-Raw|ConvertFrom-Json}else{$null};$rows.Add([pscustomobject]@{policy=$policy;clientExit=$process.ExitCode;client=$client;receiptCount=if(Test-Path(Join-Path$row'receipts.log')){@(Get-Content(Join-Path$row'receipts.log')).Count}else{0}})
+            }
+            catch{$rows.Add([pscustomobject]@{policy=$policy;orchestrationError=$_.Exception.ToString()})}
+            finally{New-Item -ItemType File -Force -Path $stop|Out-Null;Start-Sleep 2;Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue;Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue}
+          }
+          $rows|ConvertTo-Json -Depth 20|Set-Content(Join-Path$resultRoot'matrix.json')
+          [ordered]@{schema='zdb.wcf-direct-policy-summary/v1';url=$url;runnerIdentity=[Security.Principal.WindowsIdentity]::GetCurrent().Name;rows=$rows}|ConvertTo-Json -Depth 30|Set-Content(Join-Path$resultRoot'summary.json')
+          Get-Content(Join-Path$resultRoot'summary.json')
+
+      - name: Cleanup
+        if: always()
+        run: |
+          netsh http delete sslcert ipport=0.0.0.0:8443 2>$null|Out-Null
+          netsh http delete urlacl url=https://+:8443/wcf/ 2>$null|Out-Null
+          $ca='${{ steps.cert.outputs.ca }}';$leaf='${{ steps.cert.outputs.leaf }}'
+          if($leaf){Remove-Item "Cert:\LocalMachine\My\$leaf" -ErrorAction SilentlyContinue}
+          if($ca){Remove-Item "Cert:\LocalMachine\My\$ca" -ErrorAction SilentlyContinue;Remove-Item "Cert:\LocalMachine\Root\$ca" -ErrorAction SilentlyContinue}
+
+      - name: Upload diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: wcf-direct-policy-baseline-20261229
+          path: ${{ runner.temp }}/wcf-direct-results/
+          if-no-files-found: error
+          retention-days: 1

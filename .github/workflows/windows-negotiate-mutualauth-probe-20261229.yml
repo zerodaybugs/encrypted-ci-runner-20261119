@@ -1,0 +1,151 @@
+name: Windows Negotiate mutual-auth probe 20261229
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-negotiate-mutualauth-probe-20261229.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Create bounded local authentication probe
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'negotiate-probe'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+          </Project>
+          '@ | Set-Content (Join-Path $root 'Probe.csproj')
+          @'
+          using System.Net;
+          using System.Net.Security;
+          using System.Security.Principal;
+          using System.Text.Json;
+
+          var rows = new List<object>();
+          string machine = Environment.MachineName.ToLowerInvariant();
+          foreach (string package in new[] { "NTLM", "Negotiate" })
+          foreach (bool mutual in new[] { false, true })
+          foreach (string target in new[] { "host/localhost", "host/" + machine })
+          {
+              var statuses = new List<object>();
+              Exception? error = null;
+              bool clientAuthenticated = false, serverAuthenticated = false, clientMutual = false, serverMutual = false;
+              string? clientPackage = null, serverPackage = null, clientRemote = null, serverRemote = null;
+              try
+              {
+                  using var client = new NegotiateAuthentication(new NegotiateAuthenticationClientOptions
+                  {
+                      Package = package,
+                      Credential = CredentialCache.DefaultNetworkCredentials,
+                      TargetName = target,
+                      RequiredProtectionLevel = ProtectionLevel.EncryptAndSign,
+                      RequireMutualAuthentication = mutual,
+                      AllowedImpersonationLevel = TokenImpersonationLevel.Impersonation,
+                  });
+                  using var server = new NegotiateAuthentication(new NegotiateAuthenticationServerOptions
+                  {
+                      Package = package,
+                      Credential = CredentialCache.DefaultNetworkCredentials,
+                      RequiredProtectionLevel = ProtectionLevel.EncryptAndSign,
+                  });
+                  byte[]? c = null, s = null;
+                  for (int leg = 0; leg < 12; leg++)
+                  {
+                      c = client.GetOutgoingBlob(s ?? Array.Empty<byte>(), out var cs);
+                      statuses.Add(new { leg, side = "client", status = cs.ToString(), blobLength = c?.Length ?? 0 });
+                      if (c is not null)
+                      {
+                          s = server.GetOutgoingBlob(c, out var ss);
+                          statuses.Add(new { leg, side = "server", status = ss.ToString(), blobLength = s?.Length ?? 0 });
+                      }
+                      if (client.IsAuthenticated && server.IsAuthenticated) break;
+                      if (c is null && s is null) break;
+                  }
+                  clientAuthenticated = client.IsAuthenticated;
+                  serverAuthenticated = server.IsAuthenticated;
+                  clientMutual = client.IsMutuallyAuthenticated;
+                  serverMutual = server.IsMutuallyAuthenticated;
+                  clientPackage = client.Package;
+                  serverPackage = server.Package;
+                  try { clientRemote = client.RemoteIdentity?.Name; } catch { }
+                  try { serverRemote = server.RemoteIdentity?.Name; } catch { }
+              }
+              catch (Exception ex) { error = ex; }
+              rows.Add(new
+              {
+                  package,
+                  mutualRequired = mutual,
+                  target,
+                  clientAuthenticated,
+                  serverAuthenticated,
+                  clientMutual,
+                  serverMutual,
+                  clientPackage,
+                  serverPackage,
+                  clientRemote,
+                  serverRemote,
+                  error = error is null ? null : new { type = error.GetType().FullName, error.Message },
+                  statuses,
+              });
+          }
+          var result = new
+          {
+              schema = "zdb.windows-negotiate-mutualauth/v1",
+              utc = DateTimeOffset.UtcNow.ToString("O"),
+              runtime = Environment.Version.ToString(),
+              os = Environment.OSVersion.ToString(),
+              machine,
+              currentIdentity = WindowsIdentity.GetCurrent().Name,
+              rows,
+          };
+          string json = JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true });
+          Console.WriteLine(json);
+          File.WriteAllText($"result-{Environment.Version.Major}.json", json);
+          '@ | Set-Content (Join-Path $root 'Program.cs')
+
+      - name: Run exact current runtimes
+        working-directory: ${{ runner.temp }}/negotiate-probe
+        run: |
+          dotnet run -c Release -f net10.0 -p:TargetFramework=net10.0 2>&1 | Tee-Object result-10.log
+          (Get-Content Probe.csproj -Raw).Replace('net10.0','net11.0') | Set-Content Probe11.csproj
+          dotnet run -c Release -f net11.0 --project Probe11.csproj 2>&1 | Tee-Object result-11.log
+          Get-ChildItem -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $($_.Path | Split-Path -Leaf)" } |
+            Set-Content SHA256SUMS.txt
+
+      - name: Upload probe evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-negotiate-mutualauth-20261229
+          path: |
+            ${{ runner.temp }}/negotiate-probe/result-10.json
+            ${{ runner.temp }}/negotiate-probe/result-11.json
+            ${{ runner.temp }}/negotiate-probe/result-10.log
+            ${{ runner.temp }}/negotiate-probe/result-11.log
+            ${{ runner.temp }}/negotiate-probe/SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 1

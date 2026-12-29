@@ -1,0 +1,45 @@
+name: Patch and dispatch WCF r7m clean-room
+
+on:
+  push:
+    branches: [main]
+    paths: [exchange/trigger-wcf-r7m.txt]
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  patch-and-dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Bind workflow to URI-only payload and dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          workflow=.github/workflows/ephemeral-windows-wcf-cbt-r7l-20261229.yml
+          old=003f14bf49ae5696876f0c5773771996ada0de4e2f0b18dbe4fb8b13ef70e701
+          new=fc0a2b1319f4815dcf277d3f34bc1aa62bb38b2f8870eebf3b198e9c63472cb2
+          grep -q "$old" "$workflow"
+          sed -i "s/$old/$new/g" "$workflow"
+          git config user.name 'WCF clean-room dispatcher'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "$workflow"
+          git commit -m 'ci: bind WCF runner to URI-only r7m payload'
+          for attempt in 1 2 3 4 5; do
+            git pull --rebase origin main
+            if git push origin HEAD:main; then break; fi
+            test "$attempt" != 5
+            sleep 2
+          done
+          curl --fail-with-body --silent --show-error \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/${{ github.repository }}/actions/workflows/ephemeral-windows-wcf-cbt-r7l-20261229.yml/dispatches \
+            -d '{"ref":"main"}'

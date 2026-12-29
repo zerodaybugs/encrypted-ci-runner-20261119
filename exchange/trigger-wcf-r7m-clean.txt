@@ -1,4 +1,5 @@
-triggered_utc=2026-12-29T21:01:00Z
+triggered_utc=2026-12-29T21:02:30Z
 lane=wcf-https-windows-message-cbt
 identity=official-uri-only
 mode=fresh-encrypted-local-synthetic
+attempt=2

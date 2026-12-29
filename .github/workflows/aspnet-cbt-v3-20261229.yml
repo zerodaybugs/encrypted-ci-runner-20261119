@@ -1,0 +1,43 @@
+name: ASP.NET CBT semantics v3
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/aspnet-cbt-v3-20261229.yml
+      - diagnostics/aspnet-cbt-v3/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  semantics:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 11.0.101
+      - name: Run local synthetic matrix
+        run: |
+          $ErrorActionPreference='Continue'
+          $resultRoot=Join-Path $env:RUNNER_TEMP 'aspnet-cbt-v3-results'
+          New-Item -ItemType Directory -Force -Path $resultRoot|Out-Null
+          dotnet run --project diagnostics/aspnet-cbt-v3/AspNetCbtV3.csproj -c Release -- $resultRoot 2>&1 | Tee-Object -FilePath (Join-Path $resultRoot 'console.log')
+          $rc=$LASTEXITCODE
+          "$rc"|Set-Content(Join-Path $resultRoot 'exit-code.txt')
+          if(Test-Path(Join-Path $resultRoot 'summary.json')){Get-Content(Join-Path $resultRoot 'summary.json')}
+          exit 0
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aspnet-cbt-v3-20261229
+          path: ${{ runner.temp }}/aspnet-cbt-v3-results/
+          if-no-files-found: error
+          retention-days: 1

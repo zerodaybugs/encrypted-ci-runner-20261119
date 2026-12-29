@@ -1,0 +1,270 @@
+name: Windows WSL2 Samba Kerberos feasibility 20261229
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-wsl2-samba-kerberos-feasibility-20261229.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Import verified Ubuntu WSL2 rootfs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'samba-kerberos-probe'
+          $install = Join-Path $env:RUNNER_TEMP 'wsl2-samba-lab'
+          New-Item -ItemType Directory -Force -Path $root,$install | Out-Null
+          "PROBE_ROOT=$root" | Out-File $env:GITHUB_ENV -Append
+          "WSL_INSTALL=$install" | Out-File $env:GITHUB_ENV -Append
+
+          wsl --update --web-download *> (Join-Path $root 'wsl-update.log')
+          if ($LASTEXITCODE -ne 0) { throw "wsl update failed: $LASTEXITCODE" }
+          wsl --shutdown
+
+          $base = 'https://cloud-images.ubuntu.com/wsl/jammy/current'
+          $imageName = 'ubuntu-jammy-wsl-amd64-ubuntu22.04lts.rootfs.tar.gz'
+          Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS" -OutFile (Join-Path $root 'SHA256SUMS.ubuntu')
+          Invoke-WebRequest -UseBasicParsing "$base/$imageName" -OutFile (Join-Path $root $imageName)
+          $expected = ((Get-Content (Join-Path $root 'SHA256SUMS.ubuntu')) | Where-Object { $_ -match [regex]::Escape($imageName) } | Select-Object -First 1).Split()[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $root $imageName)).Hash.ToLowerInvariant()
+          if ($expected -notmatch '^[0-9a-f]{64}$' -or $actual -ne $expected) { throw 'Ubuntu image checksum failure' }
+
+          wsl --unregister ZdbSambaLab 2>$null | Out-Null
+          wsl --import ZdbSambaLab $install (Join-Path $root $imageName) --version 2 *> (Join-Path $root 'wsl-import.log')
+          if ($LASTEXITCODE -ne 0) { throw "wsl import failed: $LASTEXITCODE" }
+          Remove-Item (Join-Path $root $imageName) -Force
+
+      - name: Provision disposable Samba AD DC and SPNs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $secretRoot = Join-Path $env:RUNNER_TEMP 'samba-secrets'
+          New-Item -ItemType Directory -Force -Path $secretRoot | Out-Null
+          $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+          function New-Secret([string]$prefix) {
+            $bytes = New-Object byte[] 24
+            $rng.GetBytes($bytes)
+            return $prefix + [Convert]::ToHexString($bytes) + 'aA1!'
+          }
+          $admin = New-Secret 'Adm!'
+          $alice = New-Secret 'Ali!'
+          $svc = New-Secret 'Svc!'
+          [IO.File]::WriteAllText((Join-Path $secretRoot 'admin.txt'),$admin,[Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText((Join-Path $secretRoot 'alice.txt'),$alice,[Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText((Join-Path $secretRoot 'svc.txt'),$svc,[Text.UTF8Encoding]::new($false))
+          "SECRET_ROOT=$secretRoot" | Out-File $env:GITHUB_ENV -Append
+
+          wsl -d ZdbSambaLab -- bash -lc "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq samba krb5-user winbind dnsutils iproute2 net-tools" *> (Join-Path $env:PROBE_ROOT 'apt-install.log')
+          if ($LASTEXITCODE -ne 0) { throw "Samba package install failed: $LASTEXITCODE" }
+
+          $wslIp = (wsl -d ZdbSambaLab -- bash -lc "hostname -I | awk '{print `$1}'").Trim()
+          if ($wslIp -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw "Invalid WSL IP: $wslIp" }
+          "WSL_IP=$wslIp" | Out-File $env:GITHUB_ENV -Append
+
+          $adminLinux = '/root/admin.txt'; $aliceLinux = '/root/alice.txt'; $svcLinux = '/root/svc.txt'
+          Get-Content -Raw (Join-Path $secretRoot 'admin.txt') | wsl -d ZdbSambaLab -- bash -lc "umask 077; cat > $adminLinux"
+          Get-Content -Raw (Join-Path $secretRoot 'alice.txt') | wsl -d ZdbSambaLab -- bash -lc "umask 077; cat > $aliceLinux"
+          Get-Content -Raw (Join-Path $secretRoot 'svc.txt') | wsl -d ZdbSambaLab -- bash -lc "umask 077; cat > $svcLinux"
+
+          @'
+          set -Eeuo pipefail
+          ip=$(hostname -I | awk '{print $1}')
+          hostname dc1
+          printf '127.0.0.1 localhost\n%s dc1.lab.local dc1 server.lab.local server\n' "$ip" > /etc/hosts
+          rm -f /etc/samba/smb.conf
+          admin=$(cat /root/admin.txt)
+          alice=$(cat /root/alice.txt)
+          svc=$(cat /root/svc.txt)
+          samba-tool domain provision --realm=LAB.LOCAL --domain=LAB --server-role=dc --dns-backend=SAMBA_INTERNAL --use-rfc2307 --adminpass="$admin"
+          cp /var/lib/samba/private/krb5.conf /etc/krb5.conf
+          samba-tool user create alice "$alice" --given-name=Alice --surname=Lab
+          samba-tool user create svc "$svc" --given-name=Service --surname=Lab
+          samba-tool spn add HTTP/server.lab.local svc
+          samba-tool dns add 127.0.0.1 lab.local server A "$ip" -UAdministrator --password="$admin"
+          samba -D
+          for i in $(seq 1 60); do
+            samba-tool domain info 127.0.0.1 >/tmp/domain-info.txt 2>&1 && break
+            sleep 1
+          done
+          samba-tool domain info 127.0.0.1
+          samba-tool spn list svc
+          host -t SRV _kerberos._tcp.lab.local 127.0.0.1
+          host server.lab.local 127.0.0.1
+          ss -lntup | grep -E ':(53|88|389|445|464)\b'
+          '@ | Set-Content (Join-Path $env:PROBE_ROOT 'provision.sh')
+          Get-Content -Raw (Join-Path $env:PROBE_ROOT 'provision.sh') | wsl -d ZdbSambaLab -- bash -s *> (Join-Path $env:PROBE_ROOT 'samba-provision.log')
+          if ($LASTEXITCODE -ne 0) { throw "Samba provisioning failed: $LASTEXITCODE" }
+
+      - name: Validate Windows-to-KDC reachability and configure disposable DNS
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric,InterfaceMetric | Select-Object -First 1
+          $ifIndex = $route.InterfaceIndex
+          $dnsBefore = Get-DnsClientServerAddress -InterfaceIndex $ifIndex -AddressFamily IPv4
+          $dnsBefore | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $env:PROBE_ROOT 'dns-before.json')
+          "DNS_INTERFACE_INDEX=$ifIndex" | Out-File $env:GITHUB_ENV -Append
+          ($dnsBefore.ServerAddresses -join ',') | Set-Content (Join-Path $env:PROBE_ROOT 'dns-before.txt')
+          Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses $env:WSL_IP
+          Clear-DnsClientCache
+
+          $ports = foreach ($port in 53,88,389,445,464) {
+            $t = Test-NetConnection -ComputerName $env:WSL_IP -Port $port -WarningAction SilentlyContinue
+            [pscustomobject]@{ Port=$port; TcpTestSucceeded=$t.TcpTestSucceeded }
+          }
+          $ports | ConvertTo-Json | Set-Content (Join-Path $env:PROBE_ROOT 'ports.json')
+          if (@($ports | Where-Object { -not $_.TcpTestSucceeded }).Count -ne 0) { throw 'One or more Samba TCP ports are unreachable' }
+          Resolve-DnsName -Name '_kerberos._tcp.lab.local' -Type SRV -Server $env:WSL_IP | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $env:PROBE_ROOT 'kerberos-srv.json')
+          Resolve-DnsName -Name 'server.lab.local' -Type A -Server $env:WSL_IP | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $env:PROBE_ROOT 'server-a.json')
+
+      - name: Run Windows SSPI explicit-domain Kerberos matrix
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:PROBE_ROOT 'sspi'
+          New-Item -ItemType Directory -Force -Path $source | Out-Null
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0-windows</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+          </Project>
+          '@ | Set-Content (Join-Path $source 'Probe10.csproj')
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net11.0-windows</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+          </Project>
+          '@ | Set-Content (Join-Path $source 'Probe11.csproj')
+          @'
+          using System.Net;
+          using System.Net.Security;
+          using System.Security.Principal;
+          using System.Text.Json;
+
+          if (args.Length != 3) throw new ArgumentException("alicePassword svcPassword output");
+          string alicePassword=args[0], svcPassword=args[1], output=args[2];
+          object Run(string label, NetworkCredential clientCredential, NetworkCredential serverCredential, bool mutual)
+          {
+              var statuses=new List<object>(); Exception? error=null;
+              bool clientAuthenticated=false,serverAuthenticated=false,clientMutual=false,serverMutual=false;
+              string? clientPackage=null,serverPackage=null,clientRemote=null,serverRemote=null;
+              try
+              {
+                  using var client=new NegotiateAuthentication(new NegotiateAuthenticationClientOptions
+                  {
+                      Package="Negotiate", Credential=clientCredential, TargetName="HTTP/server.lab.local",
+                      RequiredProtectionLevel=ProtectionLevel.EncryptAndSign, RequireMutualAuthentication=mutual,
+                      AllowedImpersonationLevel=TokenImpersonationLevel.Impersonation
+                  });
+                  using var server=new NegotiateAuthentication(new NegotiateAuthenticationServerOptions
+                  {
+                      Package="Negotiate", Credential=serverCredential, RequiredProtectionLevel=ProtectionLevel.EncryptAndSign
+                  });
+                  byte[]? toClient=null;
+                  for(int leg=0;leg<16;leg++)
+                  {
+                      byte[]? toServer=client.GetOutgoingBlob(toClient??Array.Empty<byte>(),out var cs);
+                      statuses.Add(new{leg,side="client",status=cs.ToString(),blobLength=toServer?.Length??0});
+                      toClient=null;
+                      if(toServer is not null){toClient=server.GetOutgoingBlob(toServer,out var ss);statuses.Add(new{leg,side="server",status=ss.ToString(),blobLength=toClient?.Length??0});}
+                      if(client.IsAuthenticated&&server.IsAuthenticated)break;
+                      if(toServer is null&&toClient is null)break;
+                  }
+                  clientAuthenticated=client.IsAuthenticated;serverAuthenticated=server.IsAuthenticated;
+                  clientMutual=client.IsMutuallyAuthenticated;serverMutual=server.IsMutuallyAuthenticated;
+                  clientPackage=client.Package;serverPackage=server.Package;
+                  try{clientRemote=client.RemoteIdentity?.Name;}catch{}
+                  try{serverRemote=server.RemoteIdentity?.Name;}catch{}
+              }catch(Exception ex){error=ex;}
+              return new{label,mutual,clientAuthenticated,serverAuthenticated,clientMutual,serverMutual,clientPackage,serverPackage,clientRemote,serverRemote,error=error is null?null:new{type=error.GetType().FullName,error.Message},statuses};
+          }
+          var alice=new NetworkCredential("alice",alicePassword,"LAB");
+          var svc=new NetworkCredential("svc",svcPassword,"LAB");
+          var wrongAlice=new NetworkCredential("alice",alicePassword+"wrong","LAB");
+          var rows=new[]{Run("correct-mutual",alice,svc,true),Run("correct-no-mutual",alice,svc,false),Run("wrong-client",wrongAlice,svc,true)};
+          var result=new{schema="zdb.windows-wsl2-samba-sspi/v1",utc=DateTimeOffset.UtcNow.ToString("O"),runtime=Environment.Version.ToString(),os=Environment.OSVersion.ToString(),currentIdentity=WindowsIdentity.GetCurrent().Name,rows};
+          string json=JsonSerializer.Serialize(result,new JsonSerializerOptions{WriteIndented=true});Console.WriteLine(json);File.WriteAllText(output,json);
+          '@ | Set-Content (Join-Path $source 'Program.cs')
+
+          $alicePassword = Get-Content -Raw (Join-Path $env:SECRET_ROOT 'alice.txt')
+          $svcPassword = Get-Content -Raw (Join-Path $env:SECRET_ROOT 'svc.txt')
+          dotnet run -c Release --project (Join-Path $source 'Probe10.csproj') -- $alicePassword $svcPassword (Join-Path $env:PROBE_ROOT 'sspi-net10.json') *> (Join-Path $env:PROBE_ROOT 'sspi-net10.log')
+          if ($LASTEXITCODE -ne 0) { throw "net10 SSPI probe failed: $LASTEXITCODE" }
+          dotnet run -c Release --project (Join-Path $source 'Probe11.csproj') -- $alicePassword $svcPassword (Join-Path $env:PROBE_ROOT 'sspi-net11.json') *> (Join-Path $env:PROBE_ROOT 'sspi-net11.log')
+          if ($LASTEXITCODE -ne 0) { throw "net11 SSPI probe failed: $LASTEXITCODE" }
+
+          $r10 = Get-Content -Raw (Join-Path $env:PROBE_ROOT 'sspi-net10.json') | ConvertFrom-Json
+          $r11 = Get-Content -Raw (Join-Path $env:PROBE_ROOT 'sspi-net11.json') | ConvertFrom-Json
+          [ordered]@{
+            schema='zdb.windows-wsl2-samba-kerberos-feasibility/v1'
+            utc=[DateTimeOffset]::UtcNow.ToString('O')
+            wslIp=$env:WSL_IP
+            net10CorrectMutual=$r10.rows[0]
+            net11CorrectMutual=$r11.rows[0]
+            net10WrongClient=$r10.rows[2]
+            net11WrongClient=$r11.rows[2]
+            pass=($r10.rows[0].clientAuthenticated -and $r10.rows[0].serverAuthenticated -and $r10.rows[0].clientMutual -and $r10.rows[0].clientPackage -eq 'Kerberos' -and $r11.rows[0].clientAuthenticated -and $r11.rows[0].serverAuthenticated -and $r11.rows[0].clientMutual -and $r11.rows[0].clientPackage -eq 'Kerberos' -and -not $r10.rows[2].clientAuthenticated -and -not $r11.rows[2].clientAuthenticated)
+          } | ConvertTo-Json -Depth 12 | Set-Content (Join-Path $env:PROBE_ROOT 'FINAL_RESULT.json')
+          Get-Content (Join-Path $env:PROBE_ROOT 'FINAL_RESULT.json')
+
+      - name: Restore DNS and remove secrets
+        if: always()
+        run: |
+          if ($env:DNS_INTERFACE_INDEX) {
+            $before = Get-Content -Raw (Join-Path $env:PROBE_ROOT 'dns-before.json') | ConvertFrom-Json
+            $addresses = @($before.ServerAddresses)
+            if ($addresses.Count -gt 0) { Set-DnsClientServerAddress -InterfaceIndex ([int]$env:DNS_INTERFACE_INDEX) -ServerAddresses $addresses }
+            else { Set-DnsClientServerAddress -InterfaceIndex ([int]$env:DNS_INTERFACE_INDEX) -ResetServerAddresses }
+            Clear-DnsClientCache
+          }
+          if ($env:SECRET_ROOT) { Remove-Item $env:SECRET_ROOT -Recurse -Force -ErrorAction SilentlyContinue }
+          wsl --shutdown 2>$null
+          wsl --unregister ZdbSambaLab 2>$null | Out-Null
+          if ($env:PROBE_ROOT) {
+            Remove-Item (Join-Path $env:PROBE_ROOT 'provision.sh') -Force -ErrorAction SilentlyContinue
+            Get-ChildItem $env:PROBE_ROOT -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 |
+              ForEach-Object { "$($_.Hash.ToLowerInvariant())  $($_.Path | Split-Path -Leaf)" } |
+              Set-Content (Join-Path $env:PROBE_ROOT 'EVIDENCE_SHA256SUMS.txt')
+          }
+
+      - name: Upload non-secret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-wsl2-samba-kerberos-feasibility-20261229
+          path: |
+            ${{ runner.temp }}/samba-kerberos-probe/FINAL_RESULT.json
+            ${{ runner.temp }}/samba-kerberos-probe/sspi-net10.json
+            ${{ runner.temp }}/samba-kerberos-probe/sspi-net11.json
+            ${{ runner.temp }}/samba-kerberos-probe/sspi-net10.log
+            ${{ runner.temp }}/samba-kerberos-probe/sspi-net11.log
+            ${{ runner.temp }}/samba-kerberos-probe/ports.json
+            ${{ runner.temp }}/samba-kerberos-probe/kerberos-srv.json
+            ${{ runner.temp }}/samba-kerberos-probe/server-a.json
+            ${{ runner.temp }}/samba-kerberos-probe/samba-provision.log
+            ${{ runner.temp }}/samba-kerberos-probe/apt-install.log
+            ${{ runner.temp }}/samba-kerberos-probe/EVIDENCE_SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 1

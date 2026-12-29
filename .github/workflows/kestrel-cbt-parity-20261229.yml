@@ -1,0 +1,43 @@
+name: Kestrel CBT parity diagnostic
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/kestrel-cbt-parity-20261229.yml
+      - diagnostics/kestrel-cbt-parity/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 11.0.101
+      - name: Run exact parity probe
+        run: |
+          $ErrorActionPreference='Continue'
+          $resultRoot=Join-Path $env:RUNNER_TEMP 'kestrel-cbt-parity'
+          New-Item -ItemType Directory -Force -Path $resultRoot|Out-Null
+          dotnet run --project diagnostics/kestrel-cbt-parity/KestrelCbtParity.csproj -c Release -- (Join-Path $resultRoot 'result.json') 2>&1 | Tee-Object -FilePath (Join-Path $resultRoot 'console.log')
+          $rc=$LASTEXITCODE
+          "$rc"|Set-Content(Join-Path $resultRoot 'exit-code.txt')
+          if(Test-Path(Join-Path $resultRoot 'result.json')){Get-Content(Join-Path $resultRoot 'result.json')}
+          exit 0
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kestrel-cbt-parity-20261229
+          path: ${{ runner.temp }}/kestrel-cbt-parity/
+          if-no-files-found: error
+          retention-days: 1

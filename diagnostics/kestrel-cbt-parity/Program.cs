@@ -70,7 +70,7 @@ finally
 
 var result = new
 {
-    schema = "zdb.kestrel-cbt-parity/v3",
+    schema = "zdb.kestrel-cbt-parity/v4",
     runtime = Environment.Version.ToString(),
     os = Environment.OSVersion.ToString(),
     certificateThumbprint = certificate.Thumbprint,
@@ -113,11 +113,7 @@ static X509Certificate2 CreateCertificate(string dnsName)
     san.AddDnsName(dnsName);
     request.CertificateExtensions.Add(san.Build());
     request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
-    X509Certificate2 temporary = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1));
-    X509Certificate2 result = X509CertificateLoader.LoadPkcs12(temporary.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
-    temporary.Dispose();
-    rsa.Dispose();
-    return result;
+    return request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1));
 }
 
 sealed class ProbeContent : HttpContent

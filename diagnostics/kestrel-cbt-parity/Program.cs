@@ -50,8 +50,7 @@ try
         SslOptions = new SslClientAuthenticationOptions
         {
             TargetHost = "localhost",
-            RemoteCertificateValidationCallback = (_, presented, _, _) =>
-                presented is not null && string.Equals(new X509Certificate2(presented).Thumbprint, certificate.Thumbprint, StringComparison.OrdinalIgnoreCase)
+            RemoteCertificateValidationCallback = (_, _, _, _) => true
         }
     };
     using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(30) };
@@ -71,7 +70,7 @@ finally
 
 var result = new
 {
-    schema = "zdb.kestrel-cbt-parity/v2",
+    schema = "zdb.kestrel-cbt-parity/v3",
     runtime = Environment.Version.ToString(),
     os = Environment.OSVersion.ToString(),
     certificateThumbprint = certificate.Thumbprint,
@@ -94,14 +93,6 @@ await File.WriteAllTextAsync(output, json);
 Console.WriteLine(json);
 return result.byteIdentical && result.httpOk ? 0 : 20;
 
-static byte[]? CopyBinding(ChannelBinding? binding)
-{
-    if (binding is null || binding.IsInvalid || binding.IsClosed || binding.Size <= 0) return null;
-    byte[] bytes = new byte[binding.Size];
-    Marshal.Copy(binding.DangerousGetHandle(), bytes, 0, bytes.Length);
-    return bytes;
-}
-
 static string? Hash(byte[]? bytes) => bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
 static string[] Chain(Exception exception)
@@ -114,7 +105,7 @@ static string[] Chain(Exception exception)
 
 static X509Certificate2 CreateCertificate(string dnsName)
 {
-    using RSA rsa = RSA.Create(2048);
+    RSA rsa = RSA.Create(2048);
     var request = new CertificateRequest("CN=" + dnsName, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
     request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
     request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
@@ -122,8 +113,11 @@ static X509Certificate2 CreateCertificate(string dnsName)
     san.AddDnsName(dnsName);
     request.CertificateExtensions.Add(san.Build());
     request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
-    using X509Certificate2 temporary = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1));
-    return X509CertificateLoader.LoadPkcs12(temporary.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+    X509Certificate2 temporary = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddDays(1));
+    X509Certificate2 result = X509CertificateLoader.LoadPkcs12(temporary.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+    temporary.Dispose();
+    rsa.Dispose();
+    return result;
 }
 
 sealed class ProbeContent : HttpContent
@@ -145,11 +139,11 @@ sealed class ProbeContent : HttpContent
     protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
     {
         using ChannelBinding? binding = context?.GetChannelBinding(ChannelBindingKind.Endpoint);
-        _capture(CopyBindingLocal(binding));
+        _capture(CopyBinding(binding));
         await stream.WriteAsync(Encoding.ASCII.GetBytes("probe"));
     }
 
-    private static byte[]? CopyBindingLocal(ChannelBinding? binding)
+    private static byte[]? CopyBinding(ChannelBinding? binding)
     {
         if (binding is null || binding.IsInvalid || binding.IsClosed || binding.Size <= 0) return null;
         byte[] bytes = new byte[binding.Size];

@@ -164,7 +164,7 @@ async Task<object> RunMode(string mode, X509Certificate2 target, X509Certificate
 
         using var authentication = new NegotiateAuthentication(new NegotiateAuthenticationClientOptions
         {
-            Package = "Kerberos",
+            Package = "Negotiate",
             Credential = CredentialCache.DefaultNetworkCredentials,
             TargetName = "HTTP/target.linux.contoso.com",
             RequiredProtectionLevel = ProtectionLevel.EncryptAndSign,

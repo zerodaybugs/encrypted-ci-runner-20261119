@@ -1,0 +1,158 @@
+name: Cookie root-dot GA OpenAPI source-secret r2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/cookie-rootdot-openapi-ga-r2-20261230.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ga-openapi-source-secret:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Decode exact source bundle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SRC="$RUNNER_TEMP/cookie-openapi-ga-r2-src"; RESULTS="$RUNNER_TEMP/cookie-openapi-ga-r2-results"; STATE="$RUNNER_TEMP/cookie-openapi-ga-r2-state"
+          mkdir -p "$SRC" "$RESULTS" "$STATE"
+          base64 -d exchange/cookie-openapi-ga-r2/source.zip.b64 > "$STATE/source.zip"
+          echo '0b06aa2055b1399c0c8bfaba04444bdd171d56026154a29fa17583003efa6bc4  '"$STATE/source.zip" | sha256sum -c -
+          unzip -q "$STATE/source.zip" -d "$SRC"
+          grep -q 'CLIENT_SOURCE_ONLY_' "$SRC/Program.cs"
+          grep -q 'storedSecretMatchesSource' "$SRC/Program.cs"
+          printf 'SRC=%s\nRESULTS=%s\nSTATE=%s\n' "$SRC" "$RESULTS" "$STATE" >> "$GITHUB_ENV"
+          sha256sum "$SRC"/* > "$RESULTS/SOURCE_SHA256SUMS.txt"
+          printf '{"schema":"zdb.cookiecontainer.openapi-ga.payload.v2","sourceZipSha256":"0b06aa2055b1399c0c8bfaba04444bdd171d56026154a29fa17583003efa6bc4","workflowCommit":"%s"}\n' "$GITHUB_SHA" > "$RESULTS/payload-receipt.json"
+
+      - name: Generate isolated HTTPS identities and trust
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          P="$STATE/pki"; mkdir -p "$P"
+          cat > "$P/template.cnf" <<'EOF'
+          [ req ]
+          distinguished_name = dn
+          prompt = no
+          x509_extensions = server_root
+          [ dn ]
+          CN = PLACEHOLDER
+          [ server_root ]
+          basicConstraints = critical,CA:TRUE,pathlen:0
+          keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign,cRLSign
+          extendedKeyUsage = serverAuth
+          subjectKeyIdentifier = hash
+          authorityKeyIdentifier = keyid:always
+          subjectAltName = @san
+          [ san ]
+          DNS.1 = PLACEHOLDER
+          DNS.2 = PLACEHOLDER.
+          EOF
+          for host in victim-zdb-b.com attacker-zdb-a.com; do
+            name=${host%%-*}; sed "s/PLACEHOLDER/$host/g" "$P/template.cnf" > "$P/$name.cnf"
+            openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 2 -config "$P/$name.cnf" -keyout "$P/$name.key" -out "$P/$name.crt" >/dev/null 2>&1
+            sudo cp "$P/$name.crt" "/usr/local/share/ca-certificates/zdb-openapi-r2-$name.crt"
+          done
+          sudo update-ca-certificates >/dev/null
+          echo '127.0.0.1 victim-zdb-b.com victim-zdb-b.com. attacker-zdb-a.com attacker-zdb-a.com. # ZDB_COOKIE_OPENAPI_GA_R2_LOCAL_ONLY' | sudo tee -a /etc/hosts >/dev/null
+          sha256sum "$P"/*.crt > "$RESULTS/PUBLIC_CERT_SHA256SUMS.txt"
+
+      - name: Record environment and disable proxy routing
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          dotnet --list-sdks | tee "$RESULTS/dotnet-list-sdks.txt"
+          dotnet --list-runtimes | tee "$RESULTS/dotnet-list-runtimes.txt"
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          printf 'NO_PROXY=*\nno_proxy=*\nDOTNET_CLI_TELEMETRY_OPTOUT=1\nNUGET_PACKAGES=%s\n' "$STATE/nuget" >> "$GITHUB_ENV"
+
+      - name: Run current net10 and net11 matrices
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SRC"
+          run_lane() {
+            local tfm=$1 sdk=$2 lane=$3
+            rm -rf bin obj
+            printf '{"sdk":{"version":"%s","rollForward":"disable"}}\n' "$sdk" > global.json
+            test "$(dotnet --version)" = "$sdk"
+            dotnet --info > "$RESULTS/$lane-dotnet-info.txt"
+            dotnet restore OpenApiCookieRootDot.csproj -p:TargetFrameworkOverride="$tfm" -p:SemanticKernelOpenApiVersion=1.83.0 --force-evaluate > "$RESULTS/$lane-restore.log"
+            dotnet build OpenApiCookieRootDot.csproj -c Release -p:TargetFrameworkOverride="$tfm" -p:SemanticKernelOpenApiVersion=1.83.0 --no-restore > "$RESULTS/$lane-build.log"
+            mkdir -p "$RESULTS/$lane"
+            for mode in exploit normal-domain host-only no-dot-origin separate-clients; do
+              ZDB_PKI_DIR="$STATE/pki" dotnet run --project OpenApiCookieRootDot.csproj -c Release -p:TargetFrameworkOverride="$tfm" -p:SemanticKernelOpenApiVersion=1.83.0 --no-build -- "$mode" > "$RESULTS/$lane/$mode.json"
+            done
+            for n in 2 3 4 5; do
+              ZDB_PKI_DIR="$STATE/pki" dotnet run --project OpenApiCookieRootDot.csproj -c Release -p:TargetFrameworkOverride="$tfm" -p:SemanticKernelOpenApiVersion=1.83.0 --no-build -- exploit > "$RESULTS/$lane/exploit-repeat-$n.json"
+            done
+          }
+          run_lane net10.0 10.0.405 net10
+          run_lane net11.0 11.0.101 net11
+
+      - name: Validate net-new source-secret authority
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib
+          root=pathlib.Path(os.environ['RESULTS']); summary={'schema':'zdb.cookiecontainer.openapi-ga.source-secret-summary.v2','lanes':{}}
+          for lane,framework in [('net10','.NET 10.0.16'),('net11','.NET 11.0.1')]:
+              receipts=[]
+              for path in sorted((root/lane).glob('*.json')):
+                  r=json.loads(path.read_text())
+                  assert r['pass'] is True, path
+                  assert r['requestedPluginPackage']=='Microsoft.SemanticKernel.Plugins.OpenApi/1.83.0', path
+                  assert r['customCertificateCallbackConfigured'] is False, path
+                  assert r['allowlistsDisjoint'] is True, path
+                  assert r['storedSecretMatchesSource'] is True, path
+                  assert r['sourceOnlySecretSha256']==r['storedSecretSha256'], path
+                  assert 'CLIENT_SOURCE_ONLY_' not in path.read_text(), 'raw secret leaked to receipt'
+                  receipts.append(r)
+              assert len(receipts)==9, (lane,len(receipts))
+              exploits=[r for r in receipts if r['mode']=='exploit']; controls=[r for r in receipts if r['mode']!='exploit']
+              assert len(exploits)==5
+              assert all(r['beforeIdentity']=='victim-account' and r['afterIdentity']=='attacker-account' and r['generatedOwner']=='attacker-account' and r['attackerReadStatus']==200 and r['independentAttackerReadExactSecret'] and r['defaultHttpClientUsed'] for r in exploits)
+              assert all(r['beforeIdentity']=='victim-account' and r['afterIdentity']=='victim-account' and r['generatedOwner']=='victim-account' and r['attackerReadStatus']==404 and not r['independentAttackerReadExactSecret'] for r in controls)
+              summary['lanes'][lane]={'frameworks':sorted({r['framework'] for r in receipts}),'pluginVersions':sorted({r['pluginInformationalVersion'] for r in receipts}),'pluginSha256':sorted({r['pluginAssemblySha256'] for r in receipts}),'runtimePrimitivesSha256':sorted({r['systemNetPrimitivesSha256'] for r in receipts}),'exploitPasses':len(exploits),'controlsPass':True,'sourceSecretHashMatches':True}
+          (root/'GA_SOURCE_SECRET_SUMMARY.json').write_text(json.dumps(summary,indent=2,sort_keys=True)+'\n')
+          print(json.dumps(summary,indent=2,sort_keys=True))
+          PY
+
+      - name: Finalize evidence manifest
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RESULTS"
+          find "$RESULTS" -type f ! -name SHA256SUMS.txt -print0 | sort -z | while IFS= read -r -d '' f; do printf '%s  %s\n' "$(sha256sum "$f"|awk '{print $1}')" "${f#$RESULTS/}"; done > "$RESULTS/SHA256SUMS.txt"
+
+      - name: Cleanup local trust and keys
+        if: always()
+        shell: bash
+        run: |
+          sudo sed -i '/ZDB_COOKIE_OPENAPI_GA_R2_LOCAL_ONLY/d' /etc/hosts || true
+          sudo rm -f /usr/local/share/ca-certificates/zdb-openapi-r2-victim.crt /usr/local/share/ca-certificates/zdb-openapi-r2-attacker.crt
+          sudo update-ca-certificates --fresh >/dev/null 2>&1 || true
+          rm -f "$STATE/pki"/*.key || true
+
+      - name: Upload GA source-secret evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cookie-rootdot-openapi-ga-r2-source-secret-results
+          path: ${{ runner.temp }}/cookie-openapi-ga-r2-results/
+          if-no-files-found: error
+          retention-days: 1

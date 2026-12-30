@@ -1,0 +1,161 @@
+name: X509 certificate-policy native Windows oracle r4f
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/x509-policy-native-windows-oracle-r4f-20261230.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-windows-oracle:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Stage hash-bound oracle source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = Join-Path $env:RUNNER_TEMP 'x509-r4f-src'
+          $results = Join-Path $env:RUNNER_TEMP 'x509-r4f-results'
+          New-Item -ItemType Directory -Force -Path $src,$results | Out-Null
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'exchange/x509-policy-windows-oracle-r4/WindowsPolicyMatrix.cs') $src
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'exchange/x509-policy-windows-oracle-r4/WindowsPolicyMatrix10.csproj') $src
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'exchange/x509-policy-windows-oracle-r4/WindowsPolicyMatrix11.csproj') $src
+          "SRC=$src" | Out-File $env:GITHUB_ENV -Append
+          "RESULTS=$results" | Out-File $env:GITHUB_ENV -Append
+          Get-ChildItem $src -File | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f ((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()),$_.Name
+          } | Set-Content -Encoding ascii (Join-Path $results 'SOURCE_SHA256SUMS.txt')
+          [ordered]@{
+            schema = 'msrc.dotnet.x509.native-windows-oracle.payload.v1'
+            workflowCommit = $env:GITHUB_SHA
+            runnerOS = $env:RUNNER_OS
+            runnerArch = $env:RUNNER_ARCH
+          } | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $results 'payload-receipt.json')
+
+      - name: Record exact current environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet --list-sdks | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'dotnet-list-sdks.txt')
+          dotnet --list-runtimes | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'dotnet-list-runtimes.txt')
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'windows-os.json')
+
+      - name: Run .NET 10.0.16 managed and native Windows matrix
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:SRC
+          try {
+            '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' | Set-Content -Encoding ascii global.json
+            if ((dotnet --version).Trim() -ne '10.0.405') { throw 'SDK 10 identity failure' }
+            dotnet --info | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'net10-dotnet-info.txt')
+            $out = Join-Path $env:RUNNER_TEMP 'x509-r4f-net10-out'
+            $obj = Join-Path $env:RUNNER_TEMP 'x509-r4f-net10-obj'
+            dotnet build WindowsPolicyMatrix10.csproj -c Release --nologo -p:BaseIntermediateOutputPath="$obj\\" -p:OutputPath="$out\\" | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'net10-build.log')
+            if ($LASTEXITCODE -ne 0) { throw 'net10 build failed' }
+            & dotnet (Join-Path $out 'WindowsPolicyMatrix10.dll') | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'net10-windows-policy-matrix.json')
+            if ($LASTEXITCODE -ne 0) { throw 'net10 matrix failed' }
+          }
+          finally { Pop-Location }
+
+      - name: Run .NET 11.0.1 managed and native Windows matrix
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:SRC
+          try {
+            '{"sdk":{"version":"11.0.101","rollForward":"disable"}}' | Set-Content -Encoding ascii global.json
+            if ((dotnet --version).Trim() -ne '11.0.101') { throw 'SDK 11 identity failure' }
+            dotnet --info | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'net11-dotnet-info.txt')
+            $out = Join-Path $env:RUNNER_TEMP 'x509-r4f-net11-out'
+            $obj = Join-Path $env:RUNNER_TEMP 'x509-r4f-net11-obj'
+            dotnet build WindowsPolicyMatrix11.csproj -c Release --nologo -p:BaseIntermediateOutputPath="$obj\\" -p:OutputPath="$out\\" | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'net11-build.log')
+            if ($LASTEXITCODE -ne 0) { throw 'net11 build failed' }
+            & dotnet (Join-Path $out 'WindowsPolicyMatrix11.dll') | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'net11-windows-policy-matrix.json')
+            if ($LASTEXITCODE -ne 0) { throw 'net11 matrix failed' }
+          }
+          finally { Pop-Location }
+
+      - name: Classify Windows policy semantics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @'
+          import json, os, pathlib
+          root = pathlib.Path(os.environ['RESULTS'])
+          def load(name): return json.loads((root / name).read_text(encoding='utf-8-sig'))
+          def rows(doc): return {x['Name'] if 'Name' in x else x['name']: x for x in doc['rows']}
+          d10, d11 = load('net10-windows-policy-matrix.json'), load('net11-windows-policy-matrix.json')
+          r10, r11 = rows(d10), rows(d11)
+          controls = {}
+          for tag, r in (('net10', r10), ('net11', r11)):
+              controls[tag+'NativeCallsSucceeded'] = all(bool(x['native']['ApiCallSucceeded']) for x in r.values())
+              controls[tag+'ManagedValidAccepted'] = bool(r['valid-requested-policy']['managed']['Accepted'])
+              controls[tag+'NativeValidAccepted'] = bool(r['valid-requested-policy']['native']['Accepted'])
+              controls[tag+'ManagedLeafWrongDenied'] = not bool(r['leaf-wrong-policy']['managed']['Accepted'])
+              controls[tag+'NativeLeafWrongDenied'] = not bool(r['leaf-wrong-policy']['native']['Accepted'])
+              controls[tag+'ManagedIntermediateWrongDenied'] = not bool(r['intermediate-wrong-policy']['managed']['Accepted'])
+              controls[tag+'NativeIntermediateWrongDenied'] = not bool(r['intermediate-wrong-policy']['native']['Accepted'])
+          missing = {
+              'net10ManagedLeaf': bool(r10['leaf-missing-certificatePolicies']['managed']['Accepted']),
+              'net10NativeLeaf': bool(r10['leaf-missing-certificatePolicies']['native']['Accepted']),
+              'net10ManagedIntermediate': bool(r10['intermediate-missing-certificatePolicies']['managed']['Accepted']),
+              'net10NativeIntermediate': bool(r10['intermediate-missing-certificatePolicies']['native']['Accepted']),
+              'net11ManagedLeaf': bool(r11['leaf-missing-certificatePolicies']['managed']['Accepted']),
+              'net11NativeLeaf': bool(r11['leaf-missing-certificatePolicies']['native']['Accepted']),
+              'net11ManagedIntermediate': bool(r11['intermediate-missing-certificatePolicies']['managed']['Accepted']),
+              'net11NativeIntermediate': bool(r11['intermediate-missing-certificatePolicies']['native']['Accepted']),
+          }
+          vals = list(missing.values())
+          if all(vals): classification = 'WINDOWS_MANAGED_AND_NATIVE_ACCEPT_POLICY_LESS_NON_ANCHOR'
+          elif not any(vals): classification = 'WINDOWS_MANAGED_AND_NATIVE_FAIL_CLOSED_POLICY_LESS_NON_ANCHOR'
+          else: classification = 'WINDOWS_POLICY_SEMANTICS_MIXED'
+          summary = {
+              'schema': 'msrc.dotnet.x509.native-windows-oracle-summary.v1',
+              'classification': classification,
+              'allControlsPass': all(controls.values()),
+              'controls': controls,
+              'missingCertificatePolicies': missing,
+              'net10Framework': d10['framework'],
+              'net11Framework': d11['framework'],
+              'net10CryptoAssemblySha256': d10['cryptoAssemblySha256'],
+              'net11CryptoAssemblySha256': d11['cryptoAssemblySha256'],
+          }
+          (root/'WINDOWS_ORACLE_SUMMARY.json').write_text(json.dumps(summary, indent=2, sort_keys=True)+'\n', encoding='utf-8')
+          print(json.dumps(summary, indent=2, sort_keys=True))
+          if not summary['allControlsPass']: raise SystemExit('control failure')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'classification failed' }
+
+      - name: Close evidence manifest
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $results = if ($env:RESULTS) { $env:RESULTS } else { Join-Path $env:RUNNER_TEMP 'x509-r4f-results' }
+          New-Item -ItemType Directory -Force -Path $results | Out-Null
+          Get-ChildItem $results -Recurse -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object FullName | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($results,$_.FullName).Replace('\','/')
+            "{0}  {1}" -f ((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()),$relative
+          } | Set-Content -Encoding ascii (Join-Path $results 'SHA256SUMS.txt')
+
+      - name: Upload native Windows oracle evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: x509-policy-native-windows-oracle-r4f-results
+          path: ${{ runner.temp }}/x509-r4f-results/
+          if-no-files-found: error
+          retention-days: 1

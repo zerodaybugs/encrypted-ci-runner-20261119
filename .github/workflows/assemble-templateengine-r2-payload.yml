@@ -27,8 +27,24 @@ jobs:
           set -euo pipefail
           prefix='exchange/templateengine-current-promotion-r2-20261230-b'
           expected='f596f834b58288387a5d0cd4b23c3de190eb91afaf4c6ff8d36d3e2238e52c61'
-          mapfile -t parts < <(find exchange -maxdepth 1 -type f -name 'templateengine-current-promotion-r2-20261230-b-payload.enc.part-*' | sort)
-          test "${#parts[@]}" -eq 15
+          parts=(
+            "$prefix-payload.enc.part-000"
+            "$prefix-payload.enc.part-001"
+            "$prefix-payload.enc.part-002"
+            "$prefix-payload.enc.part-003"
+            "$prefix-payload.enc.part-004"
+            "$prefix-payload.enc.part-005"
+            "$prefix-payload.enc.part-006"
+            "$prefix-payload.enc.part-007"
+            "$prefix-payload.enc.part-008"
+            "$prefix-payload.enc.part-009"
+            "$prefix-payload.enc.part-010a"
+            "$prefix-payload.enc.part-010b"
+            "$prefix-payload.enc.part-011a"
+            "$prefix-payload.enc.part-011b"
+            "$prefix-payload.enc.part-012"
+          )
+          for part in "${parts[@]}"; do test -f "$part"; done
           cat "${parts[@]}" > "$prefix-payload.enc.b64"
           actual=$(sha256sum "$prefix-payload.enc.b64" | awk '{print $1}')
           test "$actual" = "$expected"

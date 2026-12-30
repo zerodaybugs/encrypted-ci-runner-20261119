@@ -1,0 +1,42 @@
+name: Assemble Template Engine r1 ciphertext
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-*
+
+permissions:
+  contents: write
+
+concurrency:
+  group: assemble-templateengine-current-promotion-r1
+  cancel-in-progress: false
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - name: Assemble exact ciphertext descriptor
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix='exchange/templateengine-current-promotion-r1-20261230-a'
+          mapfile -t parts < <(find exchange -maxdepth 1 -type f -name 'templateengine-current-promotion-r1-20261230-a-payload.enc.part-*' | sort)
+          test "${#parts[@]}" -eq 12
+          cat "${parts[@]}" > "$prefix-payload.enc.b64"
+          actual=$(sha256sum "$prefix-payload.enc.b64" | awk '{print $1}')
+          test "$actual" = '716ce88e7f528afd8ac6ee022eac412b165a22b71ec736c9a8cee93f54182dd3'
+          git config user.name 'Encrypted payload assembler'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "$prefix-payload.enc.b64"
+          git commit -m 'ci: assemble Template Engine r1 ciphertext'
+          for i in $(seq 1 10); do
+            git pull --rebase origin main
+            git push origin HEAD:main && exit 0
+            sleep 2
+          done
+          exit 1

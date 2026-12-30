@@ -1,3 +1,4 @@
+# Registered workflow: this second commit triggers the one-shot R10 run.
 name: One-shot encrypted Windows WCF CBT clean-room r10
 
 on:

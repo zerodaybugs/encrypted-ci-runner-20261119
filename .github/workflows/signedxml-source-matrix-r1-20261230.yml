@@ -1,0 +1,160 @@
+name: Encrypted SignedXml exact-source matrix r1
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/signedxml-source-matrix-r1-20261230.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: signedxml-source-matrix-r1-20261230-a
+  cancel-in-progress: false
+
+jobs:
+  linux-source-matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      EXCHANGE_ID: signedxml-source-matrix-r1-20261230-a
+      EXPECTED_PAYLOAD_SHA256: 548ba94b826e0caa79dd39ad741d916ddb96dfdd2c9c7d5d8d47f5c468d91812
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Publish ephemeral RSA key
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/$EXCHANGE_ID"
+          mkdir -p "$work" exchange
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$work/private.pem"
+          openssl pkey -in "$work/private.pem" -pubout -out "exchange/$EXCHANGE_ID-public.pem"
+          sha256sum "exchange/$EXCHANGE_ID-public.pem" | awk '{print $1}' > "exchange/$EXCHANGE_ID-public.sha256"
+          git config user.name 'Ephemeral SignedXml exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "exchange/$EXCHANGE_ID-public.pem" "exchange/$EXCHANGE_ID-public.sha256"
+          git commit -m 'ci: publish SignedXml source-matrix public key'
+          for i in $(seq 1 10); do
+            git pull --rebase origin main
+            git push origin HEAD:main && break
+            test "$i" -lt 10
+            sleep 2
+          done
+          echo "EXCHANGE_WORK=$work" >> "$GITHUB_ENV"
+
+      - name: Receive authenticated encrypted payload
+        run: |
+          set -euo pipefail
+          prefix="exchange/$EXCHANGE_ID"
+          required=(payload-key.enc.b64 payload.iv.b64 payload.enc.b64 payload.hmac)
+          found=0
+          for i in $(seq 1 720); do
+            git fetch --quiet origin main
+            ok=1
+            for name in "${required[@]}"; do git cat-file -e "origin/main:$prefix-$name" 2>/dev/null || ok=0; done
+            if test "$ok" -eq 1; then found=1; break; fi
+            sleep 5
+          done
+          test "$found" -eq 1
+          for name in "${required[@]}"; do git show "origin/main:$prefix-$name" > "$EXCHANGE_WORK/$name"; done
+          base64 -d "$EXCHANGE_WORK/payload-key.enc.b64" > "$EXCHANGE_WORK/key.enc"
+          base64 -d "$EXCHANGE_WORK/payload.iv.b64" > "$EXCHANGE_WORK/iv.bin"
+          base64 -d "$EXCHANGE_WORK/payload.enc.b64" > "$EXCHANGE_WORK/payload.enc"
+          openssl pkeyutl -decrypt -inkey "$EXCHANGE_WORK/private.pem" -in "$EXCHANGE_WORK/key.enc" -out "$EXCHANGE_WORK/key.bin" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256
+          python3 - <<'PY'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); k=(p/'key.bin').read_bytes(); iv=(p/'iv.bin').read_bytes(); ct=(p/'payload.enc').read_bytes(); expected=(p/'payload.hmac').read_text().strip()
+          if len(k)!=64: raise SystemExit('bad key length')
+          actual=hmac.new(k[32:],iv+ct,hashlib.sha256).hexdigest()
+          if not hmac.compare_digest(actual,expected): raise SystemExit('payload HMAC failed')
+          (p/'aes.hex').write_text(k[:32].hex()); (p/'iv.hex').write_text(iv.hex())
+          PY
+          openssl enc -d -aes-256-cbc -K "$(cat "$EXCHANGE_WORK/aes.hex")" -iv "$(cat "$EXCHANGE_WORK/iv.hex")" -in "$EXCHANGE_WORK/payload.enc" -out "$EXCHANGE_WORK/payload.zip"
+          actual=$(sha256sum "$EXCHANGE_WORK/payload.zip" | awk '{print $1}')
+          test "$actual" = "$EXPECTED_PAYLOAD_SHA256"
+          mkdir "$EXCHANGE_WORK/payload"
+          unzip -q "$EXCHANGE_WORK/payload.zip" -d "$EXCHANGE_WORK/payload"
+          python3 - <<'PY'
+          import hashlib,os,pathlib,re
+          root=pathlib.Path(os.environ['EXCHANGE_WORK'])/'payload'; pat=re.compile(r'^([0-9a-f]{64})  (.+)$'); entries={}
+          for line in (root/'PAYLOAD_SHA256SUMS.txt').read_text().splitlines():
+              m=pat.fullmatch(line)
+              if not m: raise SystemExit('bad manifest line')
+              h,n=m.groups(); p=pathlib.PurePosixPath(n)
+              if p.is_absolute() or '..' in p.parts or '\\' in n or n in entries: raise SystemExit('unsafe manifest')
+              entries[n]=h
+          actual={p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and p.name!='PAYLOAD_SHA256SUMS.txt'}
+          if set(entries)!=actual: raise SystemExit('manifest coverage mismatch')
+          for n,h in entries.items():
+              if hashlib.sha256((root/n).read_bytes()).hexdigest()!=h: raise SystemExit('manifest mismatch '+n)
+          PY
+          echo "PAYLOAD_ROOT=$EXCHANGE_WORK/payload" >> "$GITHUB_ENV"
+
+      - name: Run exact source stock-fix-revert matrix
+        run: |
+          set +e
+          result="$RUNNER_TEMP/signedxml-results"
+          mkdir -p "$result"
+          bash "$PAYLOAD_ROOT/run_source_matrix.sh" "$result" > "$result/runner.log" 2>&1
+          rc=$?
+          echo "$rc" > "$result/PAYLOAD_EXIT_CODE.txt"
+          echo "RESULT_ROOT=$result" >> "$GITHUB_ENV"
+          echo "PAYLOAD_RC=$rc" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Close result manifest
+        if: always()
+        run: |
+          set -euo pipefail
+          test -n "${RESULT_ROOT:-}"
+          find "$RESULT_ROOT" -type f ! -name RESULTS_SHA256SUMS.txt -print0 | sort -z | while IFS= read -r -d '' f; do
+            printf '%s  %s\n' "$(sha256sum "$f" | awk '{print $1}')" "${f#$RESULT_ROOT/}"
+          done > "$RESULT_ROOT/RESULTS_SHA256SUMS.txt"
+
+      - name: Encrypt all evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/signedxml-ciphertext"; mkdir -p "$out"
+          (cd "$RESULT_ROOT" && zip -qr "$EXCHANGE_WORK/results.zip" .)
+          openssl rand 16 > "$EXCHANGE_WORK/out.iv"
+          python3 - <<'PY'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); k=(p/'key.bin').read_bytes()
+          (p/'out.aes').write_text(hmac.new(k,b'signedxml-r1-output-encryption',hashlib.sha256).hexdigest())
+          (p/'out.mac').write_bytes(hmac.new(k,b'signedxml-r1-output-authentication',hashlib.sha256).digest())
+          (p/'out.ivhex').write_text((p/'out.iv').read_bytes().hex())
+          PY
+          openssl enc -aes-256-cbc -K "$(cat "$EXCHANGE_WORK/out.aes")" -iv "$(cat "$EXCHANGE_WORK/out.ivhex")" -in "$EXCHANGE_WORK/results.zip" -out "$out/results.enc"
+          python3 - <<'PY'
+          import base64,hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); out=pathlib.Path(os.environ['RUNNER_TEMP'])/'signedxml-ciphertext'; iv=(p/'out.iv').read_bytes(); ct=(out/'results.enc').read_bytes(); key=(p/'out.mac').read_bytes()
+          (out/'results.hmac').write_text(hmac.new(key,iv+ct,hashlib.sha256).hexdigest()+'\n'); (out/'results.iv.b64').write_text(base64.b64encode(iv).decode()+'\n')
+          PY
+          (cd "$out" && sha256sum results.enc results.hmac results.iv.b64 > SHA256SUMS.txt)
+          rm -rf "$RESULT_ROOT" "$EXCHANGE_WORK"
+
+      - name: Upload ciphertext evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: signedxml-source-matrix-r1-encrypted-results
+          path: ${{ runner.temp }}/signedxml-ciphertext/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce matrix
+        if: always()
+        run: |
+          test "${PAYLOAD_RC:-255}" = '0'

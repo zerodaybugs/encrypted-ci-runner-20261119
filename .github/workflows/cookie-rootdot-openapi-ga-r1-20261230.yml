@@ -1,0 +1,179 @@
+name: Cookie root-dot GA OpenAPI consumer r1
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/cookie-rootdot-openapi-ga-r1-20261230.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ga-openapi-matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Decode exact source bundle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SRC="$RUNNER_TEMP/cookie-openapi-ga-r1-src"
+          RESULTS="$RUNNER_TEMP/cookie-openapi-ga-r1-results"
+          STATE="$RUNNER_TEMP/cookie-openapi-ga-r1-state"
+          mkdir -p "$SRC" "$RESULTS" "$STATE"
+          base64 -d exchange/cookie-openapi-ga-r1/source.zip.b64 > "$STATE/source.zip"
+          echo '5194cbaf7f740a9970ce9f3b3019ce38d9b555fb032be3bf6130043e25b14ae1  '"$STATE/source.zip" | sha256sum -c -
+          unzip -q "$STATE/source.zip" -d "$SRC"
+          test -f "$SRC/Program.cs"
+          test -f "$SRC/OpenApiCookieRootDot.csproj"
+          printf 'SRC=%s\nRESULTS=%s\nSTATE=%s\n' "$SRC" "$RESULTS" "$STATE" >> "$GITHUB_ENV"
+          sha256sum "$SRC"/* > "$RESULTS/SOURCE_SHA256SUMS.txt"
+          printf '{"schema":"zdb.cookiecontainer.openapi-ga.payload.v1","sourceZipSha256":"5194cbaf7f740a9970ce9f3b3019ce38d9b555fb032be3bf6130043e25b14ae1","workflowCommit":"%s"}\n' "$GITHUB_SHA" > "$RESULTS/payload-receipt.json"
+
+      - name: Generate isolated HTTPS identities and trust
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          P="$STATE/pki"; mkdir -p "$P"
+          cat > "$P/template.cnf" <<'EOF'
+          [ req ]
+          distinguished_name = dn
+          prompt = no
+          x509_extensions = server_root
+          [ dn ]
+          CN = PLACEHOLDER
+          [ server_root ]
+          basicConstraints = critical,CA:TRUE,pathlen:0
+          keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign,cRLSign
+          extendedKeyUsage = serverAuth
+          subjectKeyIdentifier = hash
+          authorityKeyIdentifier = keyid:always
+          subjectAltName = @san
+          [ san ]
+          DNS.1 = PLACEHOLDER
+          DNS.2 = PLACEHOLDER.
+          EOF
+          for host in victim-zdb-b.com attacker-zdb-a.com; do
+            name=${host%%-*}
+            sed "s/PLACEHOLDER/$host/g" "$P/template.cnf" > "$P/$name.cnf"
+            openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 2 -config "$P/$name.cnf" -keyout "$P/$name.key" -out "$P/$name.crt" >/dev/null 2>&1
+            sudo cp "$P/$name.crt" "/usr/local/share/ca-certificates/zdb-openapi-$name-self.crt"
+          done
+          sudo update-ca-certificates >/dev/null
+          echo '127.0.0.1 victim-zdb-b.com victim-zdb-b.com. attacker-zdb-a.com attacker-zdb-a.com. # ZDB_COOKIE_OPENAPI_GA_LOCAL_ONLY' | sudo tee -a /etc/hosts >/dev/null
+          sha256sum "$P"/*.crt "$P"/*.key > "$RESULTS/PKI_SHA256SUMS.txt"
+          openssl version > "$RESULTS/openssl-version.txt"
+
+      - name: Record exact SDK runtime and package environment
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          dotnet --list-sdks | tee "$RESULTS/dotnet-list-sdks.txt"
+          dotnet --list-runtimes | tee "$RESULTS/dotnet-list-runtimes.txt"
+          printf 'Microsoft.SemanticKernel.Plugins.OpenApi=1.83.0\n' > "$RESULTS/package-target.txt"
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          echo 'NO_PROXY=*' >> "$GITHUB_ENV"
+          echo 'no_proxy=*' >> "$GITHUB_ENV"
+          echo 'DOTNET_CLI_TELEMETRY_OPTOUT=1' >> "$GITHUB_ENV"
+          echo "NUGET_PACKAGES=$STATE/nuget" >> "$GITHUB_ENV"
+
+      - name: Run current .NET 10.0.16 matrix
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SRC"
+          printf '{"sdk":{"version":"10.0.405","rollForward":"disable"}}\n' > global.json
+          test "$(dotnet --version)" = '10.0.405'
+          dotnet --info > "$RESULTS/net10-dotnet-info.txt"
+          dotnet restore OpenApiCookieRootDot.csproj -p:TargetFrameworkOverride=net10.0 -p:SemanticKernelOpenApiVersion=1.83.0 --force-evaluate > "$RESULTS/net10-restore.log"
+          dotnet build OpenApiCookieRootDot.csproj -c Release -p:TargetFrameworkOverride=net10.0 -p:SemanticKernelOpenApiVersion=1.83.0 --no-restore > "$RESULTS/net10-build.log"
+          mkdir -p "$RESULTS/net10"
+          for mode in exploit normal-domain host-only no-dot-origin separate-clients; do
+            ZDB_PKI_DIR="$STATE/pki" dotnet run --project OpenApiCookieRootDot.csproj -c Release -p:TargetFrameworkOverride=net10.0 -p:SemanticKernelOpenApiVersion=1.83.0 --no-build -- "$mode" > "$RESULTS/net10/$mode.json"
+          done
+          for n in 2 3 4 5; do
+            ZDB_PKI_DIR="$STATE/pki" dotnet run --project OpenApiCookieRootDot.csproj -c Release -p:TargetFrameworkOverride=net10.0 -p:SemanticKernelOpenApiVersion=1.83.0 --no-build -- exploit > "$RESULTS/net10/exploit-repeat-$n.json"
+          done
+
+      - name: Run current .NET 11.0.1 matrix
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SRC"
+          rm -rf bin obj
+          printf '{"sdk":{"version":"11.0.101","rollForward":"disable"}}\n' > global.json
+          test "$(dotnet --version)" = '11.0.101'
+          dotnet --info > "$RESULTS/net11-dotnet-info.txt"
+          dotnet restore OpenApiCookieRootDot.csproj -p:TargetFrameworkOverride=net11.0 -p:SemanticKernelOpenApiVersion=1.83.0 --force-evaluate > "$RESULTS/net11-restore.log"
+          dotnet build OpenApiCookieRootDot.csproj -c Release -p:TargetFrameworkOverride=net11.0 -p:SemanticKernelOpenApiVersion=1.83.0 --no-restore > "$RESULTS/net11-build.log"
+          mkdir -p "$RESULTS/net11"
+          for mode in exploit normal-domain host-only no-dot-origin separate-clients; do
+            ZDB_PKI_DIR="$STATE/pki" dotnet run --project OpenApiCookieRootDot.csproj -c Release -p:TargetFrameworkOverride=net11.0 -p:SemanticKernelOpenApiVersion=1.83.0 --no-build -- "$mode" > "$RESULTS/net11/$mode.json"
+          done
+          for n in 2 3 4 5; do
+            ZDB_PKI_DIR="$STATE/pki" dotnet run --project OpenApiCookieRootDot.csproj -c Release -p:TargetFrameworkOverride=net11.0 -p:SemanticKernelOpenApiVersion=1.83.0 --no-build -- exploit > "$RESULTS/net11/exploit-repeat-$n.json"
+          done
+
+      - name: Validate GA consumer stock matrix
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import glob, hashlib, json, os, pathlib
+          root=pathlib.Path(os.environ['RESULTS'])
+          summary={'schema':'zdb.cookiecontainer.openapi-ga.matrix-summary.v1','lanes':{}}
+          for lane,framework in [('net10','.NET 10.0.16'),('net11','.NET 11.0.1')]:
+              files=sorted((root/lane).glob('*.json'))
+              if len(files)!=9: raise SystemExit(f'{lane}: file count {len(files)}')
+              receipts=[]
+              for path in files:
+                  r=json.loads(path.read_text())
+                  if r.get('pass') is not True: raise SystemExit(f'{path}: pass false')
+                  if r.get('requestedPluginPackage')!='Microsoft.SemanticKernel.Plugins.OpenApi/1.83.0': raise SystemExit(f'{path}: package mismatch')
+                  if r.get('customCertificateCallbackConfigured') is not False: raise SystemExit(f'{path}: callback')
+                  if r.get('allowlistsDisjoint') is not True: raise SystemExit(f'{path}: allowlist')
+                  receipts.append({'file':path.name,'mode':r['mode'],'framework':r['framework'],'pluginVersion':r.get('pluginInformationalVersion'),'pluginSha256':r['pluginAssemblySha256'],'runtimePrimitivesSha256':r['systemNetPrimitivesSha256'],'before':r['beforeIdentity'],'after':r['afterIdentity'],'owner':r['generatedOwner'],'attackerReadStatus':r['attackerReadStatus'],'exactRead':r['independentAttackerReadExactSecret'],'defaultHttpClientUsed':r['defaultHttpClientUsed']})
+              exploits=[x for x in receipts if x['mode']=='exploit']
+              if len(exploits)!=5: raise SystemExit(f'{lane}: exploit count')
+              if not all(x['after']=='attacker-account' and x['owner']=='attacker-account' and x['attackerReadStatus']==200 and x['exactRead'] and x['defaultHttpClientUsed'] for x in exploits): raise SystemExit(f'{lane}: exploit predicate')
+              controls=[x for x in receipts if x['mode']!='exploit']
+              if not all(x['after']=='victim-account' and x['owner']=='victim-account' and x['attackerReadStatus']==404 and not x['exactRead'] for x in controls): raise SystemExit(f'{lane}: control predicate')
+              summary['lanes'][lane]={'receipts':receipts,'exploitPasses':len(exploits),'controlsPass':True}
+          (root/'GA_MATRIX_SUMMARY.json').write_text(json.dumps(summary,indent=2,sort_keys=True)+'\n')
+          print(json.dumps(summary,indent=2,sort_keys=True))
+          PY
+
+      - name: Finalize evidence manifest
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RESULTS"
+          find "$RESULTS" -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum | sed "s#  $RESULTS/##" > "$RESULTS/SHA256SUMS.txt"
+
+      - name: Cleanup local trust and names
+        if: always()
+        shell: bash
+        run: |
+          sudo sed -i '/ZDB_COOKIE_OPENAPI_GA_LOCAL_ONLY/d' /etc/hosts || true
+          sudo rm -f /usr/local/share/ca-certificates/zdb-openapi-victim-self.crt /usr/local/share/ca-certificates/zdb-openapi-attacker-self.crt
+          sudo update-ca-certificates --fresh >/dev/null 2>&1 || true
+          rm -f "$STATE/pki"/*.key || true
+
+      - name: Upload GA OpenAPI evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cookie-rootdot-openapi-ga-r1-results
+          path: ${{ runner.temp }}/cookie-openapi-ga-r1-results/
+          if-no-files-found: error
+          retention-days: 1

@@ -1,0 +1,122 @@
+name: X509 certificate-policy Windows oracle r4d
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/x509-policy-windows-oracle-r4d-20261230.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-oracle:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Decode source and install Windows oracle files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = Join-Path $env:RUNNER_TEMP 'x509-r4d-src'
+          $results = Join-Path $env:RUNNER_TEMP 'x509-r4d-results'
+          New-Item -ItemType Directory -Force -Path $src,$results | Out-Null
+          "SRC=$src" | Out-File $env:GITHUB_ENV -Append
+          "RESULTS=$results" | Out-File $env:GITHUB_ENV -Append
+          $zip = Join-Path $env:RUNNER_TEMP 'x509-r4d-source.zip'
+          $b64 = Join-Path $env:GITHUB_WORKSPACE 'exchange/x509-policy-windows-oracle-r4-source.zip.b64'
+          [IO.File]::WriteAllBytes($zip,[Convert]::FromBase64String((Get-Content -Raw $b64).Trim()))
+          $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($sha -ne '3581607b89c08fd2c709bfde5289a6f64188cde34fc7d64c86d93ef7a6fd0279') { throw "payload digest mismatch $sha" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $src -Force
+          $oracle = Join-Path $env:GITHUB_WORKSPACE 'exchange/x509-policy-windows-oracle-r4'
+          Copy-Item (Join-Path $oracle 'WindowsPolicyMatrix.cs') (Join-Path $src 'poc/WindowsPolicyMatrix.cs')
+          Copy-Item (Join-Path $oracle 'WindowsPolicyMatrix10.csproj') (Join-Path $src 'poc/WindowsPolicyMatrix10.csproj')
+          Copy-Item (Join-Path $oracle 'WindowsPolicyMatrix11.csproj') (Join-Path $src 'poc/WindowsPolicyMatrix11.csproj')
+          foreach ($f in @('poc/generate.sh','poc/DirectProbe.cs','poc/TlsProbe.cs','poc/WindowsPolicyMatrix.cs','poc/DirectProbe10.csproj','poc/DirectProbe11.csproj','poc/TlsProbe10.csproj','poc/TlsProbe11.csproj','poc/WindowsPolicyMatrix10.csproj','poc/WindowsPolicyMatrix11.csproj')) {
+            if (-not (Test-Path (Join-Path $src $f))) { throw "missing source member $f" }
+          }
+          [ordered]@{schema='msrc.dotnet.x509.windows-oracle.payload.v4';basePayloadSha256=$sha;workflowCommit=$env:GITHUB_SHA} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $results 'payload-receipt.json')
+
+      - name: Record Windows and SDK identities
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet --list-sdks | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'dotnet-list-sdks.txt')
+          dotnet --list-runtimes | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'dotnet-list-runtimes.txt')
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'windows-os.json')
+
+      - name: Generate fresh chains
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bash = (Get-Command bash).Source
+          $posix = ($env:SRC -replace '\\','/')
+          & $bash -lc "cd '$posix/poc' && chmod +x generate.sh && openssl version && ./generate.sh" 2>&1 | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'generate.log')
+          if ($LASTEXITCODE -ne 0) { throw "generate failed rc=$LASTEXITCODE" }
+          $pub = Join-Path $env:RESULTS 'public-certificates'
+          New-Item -ItemType Directory -Force -Path $pub | Out-Null
+          Copy-Item (Join-Path $env:SRC 'poc/certs/*.pem') $pub
+
+      - name: Run current .NET 10 and 11 matrices
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:SRC
+          try {
+            function Run-One([string]$project,[string]$assembly,[string[]]$programArgs) {
+              $out = Join-Path $env:RUNNER_TEMP "$assembly-out"
+              $obj = Join-Path $env:RUNNER_TEMP "$assembly-obj"
+              Remove-Item $out,$obj -Recurse -Force -ErrorAction SilentlyContinue
+              dotnet build $project -c Release --nologo -p:BaseIntermediateOutputPath="$obj\\" -p:OutputPath="$out\\" | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS "$assembly-build.log")
+              if ($LASTEXITCODE -ne 0) { throw "build failed $project" }
+              & dotnet (Join-Path $out "$assembly.dll") @programArgs | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS "$assembly.json")
+              if ($LASTEXITCODE -ne 0) { throw "run failed $project" }
+            }
+            $certs = Join-Path $env:SRC 'poc/certs'
+
+            '{"sdk":{"version":"10.0.405","rollForward":"disable"}}' | Set-Content -Encoding ascii global.json
+            if ((dotnet --version).Trim() -ne '10.0.405') { throw 'SDK 10 identity failure' }
+            dotnet --info | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'net10-dotnet-info.txt')
+            Run-One 'poc/DirectProbe10.csproj' 'DirectProbe10' @($certs)
+            Run-One 'poc/TlsProbe10.csproj' 'TlsProbe10' @($certs)
+            Run-One 'poc/WindowsPolicyMatrix10.csproj' 'WindowsPolicyMatrix10' @()
+
+            '{"sdk":{"version":"11.0.101","rollForward":"disable"}}' | Set-Content -Encoding ascii global.json
+            if ((dotnet --version).Trim() -ne '11.0.101') { throw 'SDK 11 identity failure' }
+            dotnet --info | Set-Content -Encoding utf8NoBOM (Join-Path $env:RESULTS 'net11-dotnet-info.txt')
+            Run-One 'poc/DirectProbe11.csproj' 'DirectProbe11' @($certs)
+            Run-One 'poc/TlsProbe11.csproj' 'TlsProbe11' @($certs)
+            Run-One 'poc/WindowsPolicyMatrix11.csproj' 'WindowsPolicyMatrix11' @()
+          }
+          finally { Pop-Location }
+
+      - name: Close evidence manifest
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $results = if ($env:RESULTS) { $env:RESULTS } else { Join-Path $env:RUNNER_TEMP 'x509-r4d-results' }
+          New-Item -ItemType Directory -Force -Path $results | Out-Null
+          if ($env:SRC -and (Test-Path (Join-Path $env:SRC 'poc/WindowsPolicyMatrix.cs'))) { Copy-Item (Join-Path $env:SRC 'poc/WindowsPolicyMatrix.cs') $results }
+          Get-ChildItem $results -Recurse -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object FullName | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($results,$_.FullName).Replace('\','/')
+            "{0}  {1}" -f ((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()),$relative
+          } | Set-Content -Encoding ascii (Join-Path $results 'SHA256SUMS.txt')
+
+      - name: Upload Windows oracle evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: x509-policy-windows-oracle-r4d-results
+          path: ${{ runner.temp }}/x509-r4d-results/
+          if-no-files-found: error
+          retention-days: 1

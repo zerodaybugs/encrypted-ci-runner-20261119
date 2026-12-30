@@ -1,6 +1,6 @@
 SCHEMA=zdb.templateengine.ciphertext-assembly/v1
 PART_COUNT=12
-PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-000 BYTES=9321 SHA256=12f3ef09bfdcead327839f2e086ac5e089b743e9f7de5245d8c2fc54e1023443
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-000 BYTES=3133 SHA256=85da93f5c5390e74e184ce92d2932ed30c4df959a44bef4c919e6f7c818e7999
 PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-001 BYTES=3133 SHA256=4a86737e28eea2c22595f6ee93cb3518d416af85d62732ba2d24c6c3419acb14
 PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-002 BYTES=3133 SHA256=4e9f492340b5b07294b929db8e8d898c5872fc78b48a776aed6aa72e9bc3c5f0
 PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-003 BYTES=3133 SHA256=2c6057777b0489ac6ef9188f956112a4508c90cedc7e84b2f7f52bdd92b124c8
@@ -13,5 +13,5 @@ PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-00
 PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-010 BYTES=3133 SHA256=b92e57b363460d6c0c9f2fac1c0651c2409eb42e35ee45a5ef330c54aa247a76
 PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-011 BYTES=3130 SHA256=0a46145b67910ebb62392583f0e5b79d7ce36af3b7cb2bde2d20209bfea84500
 EXPECTED_SHA256=716ce88e7f528afd8ac6ee022eac412b165a22b71ec736c9a8cee93f54182dd3
-ACTUAL_SHA256=8017ff06b3e2ed4cca299b1aba2f58f24d685e89466967e654228d1347ecbcd7
-STATUS=FAIL_AGGREGATE_SHA256
+ACTUAL_SHA256=716ce88e7f528afd8ac6ee022eac412b165a22b71ec736c9a8cee93f54182dd3
+STATUS=PASS

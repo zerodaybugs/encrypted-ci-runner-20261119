@@ -1,0 +1,17 @@
+SCHEMA=zdb.templateengine.ciphertext-assembly/v1
+PART_COUNT=12
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-000 BYTES=9321 SHA256=12f3ef09bfdcead327839f2e086ac5e089b743e9f7de5245d8c2fc54e1023443
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-001 BYTES=3133 SHA256=4a86737e28eea2c22595f6ee93cb3518d416af85d62732ba2d24c6c3419acb14
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-002 BYTES=3133 SHA256=4e9f492340b5b07294b929db8e8d898c5872fc78b48a776aed6aa72e9bc3c5f0
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-003 BYTES=3133 SHA256=2c6057777b0489ac6ef9188f956112a4508c90cedc7e84b2f7f52bdd92b124c8
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-004 BYTES=3133 SHA256=9338ed7b986732fe4810d113ae725224d195d884390df256ed9df94ebc872d3b
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-005 BYTES=3133 SHA256=87230c79de4cc8006c5951203ae003fa3d9567ea91d27b88e43fa3b5a160a5ad
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-006 BYTES=3133 SHA256=e28300aa37bb9e1afe41a78fb5b647b5fac1bdbd46cb0f49c9a3bf25701f6d52
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-007 BYTES=3133 SHA256=d8782cb1793bc292d3e44cfd07f603a943b27443aacdc89337f425220530dd8a
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-008 BYTES=3133 SHA256=ea6e4350ea4f7edc1c7f0fd69360ad46f8d6f44b447b0c5e5ce27c3f69b3a4f3
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-009 BYTES=3133 SHA256=efa288d6a6ce6f0f9b08a2c788dccb7fd3f8b665c84f48a91eed09ccc9e60af0
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-010 BYTES=3133 SHA256=b92e57b363460d6c0c9f2fac1c0651c2409eb42e35ee45a5ef330c54aa247a76
+PART=exchange/templateengine-current-promotion-r1-20261230-a-payload.enc.part-011 BYTES=3130 SHA256=0a46145b67910ebb62392583f0e5b79d7ce36af3b7cb2bde2d20209bfea84500
+EXPECTED_SHA256=716ce88e7f528afd8ac6ee022eac412b165a22b71ec736c9a8cee93f54182dd3
+ACTUAL_SHA256=8017ff06b3e2ed4cca299b1aba2f58f24d685e89466967e654228d1347ecbcd7
+STATUS=FAIL_AGGREGATE_SHA256

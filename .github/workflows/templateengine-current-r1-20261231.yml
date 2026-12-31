@@ -1,0 +1,254 @@
+name: One-shot encrypted Template Engine current junction clean-room r1
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/templateengine-current-r1-20261231.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: templateengine-current-r1-20261231-a
+  cancel-in-progress: false
+
+jobs:
+  windows-cleanroom:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      EXCHANGE_ID: templateengine-current-r1-20261231-a
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with: { fetch-depth: 0 }
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Publish ephemeral RSA key
+        run: |
+          $ErrorActionPreference='Stop'
+          $work=Join-Path $env:RUNNER_TEMP $env:EXCHANGE_ID
+          New-Item -ItemType Directory -Force -Path $work,'exchange' | Out-Null
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out (Join-Path $work 'private.pem')
+          if($LASTEXITCODE){throw 'key generation failed'}
+          openssl pkey -in (Join-Path $work 'private.pem') -pubout -out (Join-Path 'exchange' "$env:EXCHANGE_ID-public.pem")
+          if($LASTEXITCODE){throw 'public-key generation failed'}
+          (Get-FileHash -Algorithm SHA256 (Join-Path 'exchange' "$env:EXCHANGE_ID-public.pem")).Hash.ToLowerInvariant() | Set-Content -Encoding ascii (Join-Path 'exchange' "$env:EXCHANGE_ID-public.sha256")
+          git config user.name 'Ephemeral Template Engine exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "exchange/$env:EXCHANGE_ID-public.pem" "exchange/$env:EXCHANGE_ID-public.sha256"
+          git commit -m 'ci: publish Template Engine r1 public key'
+          for($i=1;$i-le8;$i++){
+            git pull --rebase origin main
+            git push origin HEAD:main
+            if($LASTEXITCODE-eq0){break}
+            if($i-eq8){throw 'public-key push failed'}
+            Start-Sleep 2
+          }
+          "EXCHANGE_WORK=$work" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Receive authenticated encrypted payload
+        run: |
+          $ErrorActionPreference='Stop'
+          $prefix="exchange/$env:EXCHANGE_ID"
+          $found=$false
+          for($i=0;$i-lt1080;$i++){
+            git fetch --quiet origin main
+            git cat-file -e "origin/main:$prefix-payload-url.txt" 2>$null
+            $hasUrl=$LASTEXITCODE-eq0
+            git cat-file -e "origin/main:$prefix-payload-channel.sha256" 2>$null
+            $hasHash=$LASTEXITCODE-eq0
+            if($hasUrl-and$hasHash){$found=$true;break}
+            Start-Sleep 5
+          }
+          if(-not$found){throw 'payload descriptor timeout'}
+          $url=((git show "origin/main:$prefix-payload-url.txt")-join'').Trim()
+          $expected=((git show "origin/main:$prefix-payload-channel.sha256")-join'').Trim().ToLowerInvariant()
+          if($url-notmatch'^https://tmpfiles\.org/dl/'-or$expected-notmatch'^[0-9a-f]{64}$'){throw 'invalid payload descriptor'}
+          $bundle=Join-Path $env:EXCHANGE_WORK 'payload-channel.zip'
+          Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $bundle -MaximumRedirection 5
+          if((Get-FileHash -Algorithm SHA256 $bundle).Hash.ToLowerInvariant()-ne$expected){throw 'payload-channel digest mismatch'}
+          $channel=Join-Path $env:EXCHANGE_WORK 'channel'
+          Expand-Archive $bundle $channel -Force
+          $required=@('payload-key.enc.b64','payload.iv.b64','payload.enc','payload.hmac')
+          foreach($name in $required){if(-not(Test-Path(Join-Path $channel $name))){throw "missing channel member $name"}}
+          if(@(Get-ChildItem $channel -File|Where-Object Name -notin $required).Count-ne0){throw 'unexpected channel member'}
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'key.enc'),[Convert]::FromBase64String((Get-Content -Raw (Join-Path $channel 'payload-key.enc.b64')).Trim()))
+          openssl pkeyutl -decrypt -inkey (Join-Path $env:EXCHANGE_WORK 'private.pem') -in (Join-Path $env:EXCHANGE_WORK 'key.enc') -out (Join-Path $env:EXCHANGE_WORK 'key.bin') -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256
+          if($LASTEXITCODE){throw 'key decryption failed'}
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'iv.bin'),[Convert]::FromBase64String((Get-Content -Raw (Join-Path $channel 'payload.iv.b64')).Trim()))
+          @'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); c=p/'channel'
+          k=(p/'key.bin').read_bytes(); iv=(p/'iv.bin').read_bytes(); ct=(c/'payload.enc').read_bytes(); expected=(c/'payload.hmac').read_text().strip()
+          if len(k)!=64 or not hmac.compare_digest(expected,hmac.new(k[32:],iv+ct,hashlib.sha256).hexdigest()): raise SystemExit('payload HMAC failed')
+          (p/'aes.hex').write_text(k[:32].hex()); (p/'iv.hex').write_text(iv.hex())
+          '@ | python -
+          if($LASTEXITCODE){throw 'payload authentication failed'}
+          openssl enc -d -aes-256-cbc -K (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'aes.hex')) -iv (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'iv.hex')) -in (Join-Path $channel 'payload.enc') -out (Join-Path $env:EXCHANGE_WORK 'payload.zip')
+          if($LASTEXITCODE){throw 'payload decryption failed'}
+          $payloadHash=(Get-FileHash -Algorithm SHA256 (Join-Path $env:EXCHANGE_WORK 'payload.zip')).Hash.ToLowerInvariant()
+          if($payloadHash-ne'08af21b6db65a5bacd1b14fc0eebb7810403dcd526b7335138cd313edee0fed7'){throw "unexpected payload generation $payloadHash"}
+          @'
+          import hashlib,os,pathlib,re,zipfile
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); root=p/'payload'; root.mkdir()
+          with zipfile.ZipFile(p/'payload.zip') as archive:
+              infos=archive.infolist(); seen=set(); total=sum(i.file_size for i in infos)
+              if len(infos)>100 or total>5*1024*1024: raise SystemExit('payload limits')
+              for item in infos:
+                  path=pathlib.PurePosixPath(item.filename)
+                  if path.is_absolute() or '..' in path.parts or '\\' in item.filename or item.filename in seen: raise SystemExit('unsafe payload path')
+                  seen.add(item.filename)
+              archive.extractall(root)
+          manifest=root/'PAYLOAD_SHA256SUMS.txt'; pattern=re.compile(r'^([0-9a-f]{64})  (.+)$'); entries={}
+          for line in manifest.read_text().splitlines():
+              match=pattern.fullmatch(line)
+              if not match: raise SystemExit('bad payload manifest')
+              digest,name=match.groups(); path=pathlib.PurePosixPath(name)
+              if path.is_absolute() or '..' in path.parts or name in entries: raise SystemExit('bad manifest path')
+              entries[name]=digest
+          actual={x.relative_to(root).as_posix() for x in root.rglob('*') if x.is_file() and x!=manifest}
+          if set(entries)!=actual: raise SystemExit('payload manifest coverage')
+          for name,digest in entries.items():
+              if hashlib.sha256((root/name).read_bytes()).hexdigest()!=digest: raise SystemExit('payload digest '+name)
+          '@ | python -
+          if($LASTEXITCODE){throw 'payload verification failed'}
+
+      - name: Parse PowerShell and record exact current environment
+        run: |
+          $ErrorActionPreference='Stop'
+          $payload=Join-Path $env:EXCHANGE_WORK 'payload'
+          $allErrors=[Collections.Generic.List[string]]::new()
+          foreach($script in Get-ChildItem $payload -File -Filter '*.ps1'){
+            $tokens=$null;$errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName,[ref]$tokens,[ref]$errors)
+            foreach($error in @($errors)){$allErrors.Add("$($script.Name):$($error.Extent.StartLineNumber):$($error.Message)")}
+          }
+          if($allErrors.Count-ne0){$allErrors|Write-Error;throw 'PowerShell AST parse failed'}
+          $results=Join-Path $env:RUNNER_TEMP 'templateengine-current-results'
+          New-Item -ItemType Directory -Force -Path $results | Out-Null
+          dotnet --info | Set-Content -Encoding utf8NoBOM (Join-Path $results 'dotnet-info.txt')
+          dotnet --list-sdks | Set-Content -Encoding utf8NoBOM (Join-Path $results 'dotnet-list-sdks.txt')
+          dotnet --list-runtimes | Set-Content -Encoding utf8NoBOM (Join-Path $results 'dotnet-list-runtimes.txt')
+          Get-ComputerInfo -Property WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture,CsName | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $results 'windows.json')
+          whoami /all | Set-Content -Encoding utf8NoBOM (Join-Path $results 'runner-whoami.txt')
+          $sdkDir='C:\Program Files\dotnet\sdk\11.0.101'
+          if(-not(Test-Path $sdkDir)){throw 'SDK 11.0.101 directory missing'}
+          Get-ChildItem $sdkDir -File -Filter 'Microsoft.TemplateEngine*.dll' | Sort-Object Name | ForEach-Object {
+            [ordered]@{name=$_.Name;version=$_.VersionInfo.FileVersion;sha256=(Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant();path=$_.FullName}
+          } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM (Join-Path $results 'templateengine-assemblies.json')
+          Get-ChildItem $sdkDir -File -Filter 'SDK-Version.Details.xml' -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName (Join-Path $results 'SDK-Version.Details.xml') -Force }
+          [ordered]@{schema='zdb.templateengine.current.payload-receipt/v1';payloadZipSha256=(Get-FileHash -Algorithm SHA256 (Join-Path $env:EXCHANGE_WORK 'payload.zip')).Hash.ToLowerInvariant();workflowCommit=$env:GITHUB_SHA;runnerOs=$env:RUNNER_OS;runnerArch=$env:RUNNER_ARCH;administrator=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $results 'payload-receipt.json')
+          "TE_RESULT_ROOT=$results" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Acquire Microsoft-signed Procmon
+        run: |
+          $ErrorActionPreference='Stop'
+          $tools=Join-Path $env:RUNNER_TEMP 'procmon'
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          $zip=Join-Path $tools 'ProcessMonitor.zip'
+          Invoke-WebRequest -UseBasicParsing 'https://download.sysinternals.com/files/ProcessMonitor.zip' -OutFile $zip
+          Expand-Archive $zip $tools -Force
+          $exe=Join-Path $tools 'Procmon64.exe'
+          if(-not(Test-Path $exe)){throw 'Procmon64.exe missing'}
+          $sig=Get-AuthenticodeSignature $exe
+          [ordered]@{status=[string]$sig.Status;subject=$sig.SignerCertificate.Subject;thumbprint=$sig.SignerCertificate.Thumbprint;sha256=(Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $env:TE_RESULT_ROOT 'procmon-provenance.json')
+          if($sig.Status-ne'Valid'-or$sig.SignerCertificate.Subject-notmatch'Microsoft'){throw 'Procmon signature gate failed'}
+          "PROCMON_EXE=$exe" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Run current stock exploit matrix under Procmon
+        run: |
+          $ErrorActionPreference='Continue'
+          $pml=Join-Path $env:TE_RESULT_ROOT 'templateengine-current-stock.pml'
+          $csv=Join-Path $env:TE_RESULT_ROOT 'templateengine-current-stock.full.csv'
+          & $env:PROCMON_EXE /AcceptEula /Quiet /Minimized /BackingFile $pml
+          Start-Sleep 3
+          & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $env:EXCHANGE_WORK 'payload/run-current.ps1') -SdkVersion '11.0.101' -RunOrdinal 1 -ResultRoot $env:TE_RESULT_ROOT *> (Join-Path $env:TE_RESULT_ROOT 'current-stock-run.log')
+          $rc=$LASTEXITCODE
+          & $env:PROCMON_EXE /Terminate | Out-Null
+          Start-Sleep 2
+          if(Test-Path $pml){
+            & $env:PROCMON_EXE /AcceptEula /Quiet /OpenLog $pml /SaveAs $csv
+            if(Test-Path $csv){
+              $header=Get-Content $csv -TotalCount 1
+              $selected=Select-String -Path $csv -Pattern 'zdb-template-benign|JunctionWatcher|dotnet.exe' | ForEach-Object {$_.Line}
+              @($header)+@($selected) | Set-Content -Encoding utf8NoBOM (Join-Path $env:TE_RESULT_ROOT 'templateengine-current-stock.filtered.csv')
+              Remove-Item $csv -Force
+            }
+          }
+          [ordered]@{schema='zdb.templateengine.current.stock-run/v1';exitCode=$rc;pmlExists=Test-Path $pml;pmlSha256=if(Test-Path $pml){(Get-FileHash -Algorithm SHA256 $pml).Hash.ToLowerInvariant()}else{$null};filteredCsvExists=Test-Path(Join-Path $env:TE_RESULT_ROOT 'templateengine-current-stock.filtered.csv');finishedUtc=[DateTimeOffset]::UtcNow} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $env:TE_RESULT_ROOT 'stock-run-receipt.json')
+          "TE_PAYLOAD_RC=$rc" | Out-File $env:GITHUB_ENV -Append
+          exit 0
+
+      - name: Validate decision-bearing stock evidence
+        run: |
+          $ErrorActionPreference='Stop'
+          $final=Get-ChildItem $env:TE_RESULT_ROOT -Recurse -File -Filter FINAL_RESULT.json | Select-Object -First 1
+          if(-not$final){throw 'FINAL_RESULT.json missing'}
+          $j=Get-Content -Raw $final.FullName | ConvertFrom-Json
+          $required=@('exactSdkVerified','exactRuntimePairVerified','separateOrdinaryUsers','directAttackerWriteDenied','namespaceEntrySwapAllowed','baseline401','preexistingReparseDestructiveChangeFailClosed','normalNoSwapControl','postPreflightRootJunctionRace','exactStockControllerOverwrite','postAttack200','exactSourceAndAclRevert401')
+          $failed=@($required|Where-Object{-not[bool]$j.$_})
+          [ordered]@{schema='zdb.templateengine.current.stock-verdict/v1';finalResultPath=[IO.Path]::GetRelativePath($env:TE_RESULT_ROOT,$final.FullName).Replace('\','/');finalVerdict=$j.finalVerdict;failedChecks=$failed;currentAffected=($j.finalVerdict-eq'PASS'-and$failed.Count-eq0-and$env:TE_PAYLOAD_RC-eq'0')} | ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $env:TE_RESULT_ROOT 'STOCK_CURRENT_VERDICT.json')
+          if($j.finalVerdict-ne'PASS'-or$failed.Count-ne0-or$env:TE_PAYLOAD_RC-ne'0'){throw "current stock gate failed: $($failed -join ',') rc=$env:TE_PAYLOAD_RC"}
+          if(-not(Test-Path(Join-Path $env:TE_RESULT_ROOT 'templateengine-current-stock.filtered.csv'))){throw 'Procmon filtered trace missing'}
+
+      - name: Finalize evidence manifest
+        if: always()
+        run: |
+          $ErrorActionPreference='Stop'
+          if(-not$env:TE_RESULT_ROOT){$env:TE_RESULT_ROOT=Join-Path $env:RUNNER_TEMP 'templateengine-current-results';New-Item -ItemType Directory -Force -Path $env:TE_RESULT_ROOT|Out-Null}
+          Get-LocalUser | Where-Object Name -match '^zdb[va][0-9a-f]{8}$' | ForEach-Object {Remove-LocalUser -Name $_.Name -ErrorAction SilentlyContinue}
+          Get-LocalGroup | Where-Object Name -match '^zdbg[0-9a-f]{8}$' | ForEach-Object {Remove-LocalGroup -Name $_.Name -ErrorAction SilentlyContinue}
+          [ordered]@{remainingUsers=@(Get-LocalUser|Where-Object Name -match '^zdb[va]');remainingGroups=@(Get-LocalGroup|Where-Object Name -like'zdbg*');finishedUtc=[DateTimeOffset]::UtcNow} | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM (Join-Path $env:TE_RESULT_ROOT 'cleanup-receipt.json')
+          Get-ChildItem $env:TE_RESULT_ROOT -Recurse -File | Where-Object Name -ne 'RESULTS_SHA256SUMS.txt' | Sort-Object FullName | Get-FileHash -Algorithm SHA256 | ForEach-Object {$relative=[IO.Path]::GetRelativePath($env:TE_RESULT_ROOT,$_.Path).Replace('\','/');"$($_.Hash.ToLowerInvariant())  $relative"} | Set-Content -Encoding ascii (Join-Path $env:TE_RESULT_ROOT 'RESULTS_SHA256SUMS.txt')
+
+      - name: Encrypt all evidence
+        if: always()
+        run: |
+          $ErrorActionPreference='Stop'
+          $out=Join-Path $env:RUNNER_TEMP 'ciphertext'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Compress-Archive -Path (Join-Path $env:TE_RESULT_ROOT '*') -DestinationPath (Join-Path $env:EXCHANGE_WORK 'results.zip') -Force
+          $iv=New-Object byte[] 16
+          [Security.Cryptography.RandomNumberGenerator]::Fill($iv)
+          [IO.File]::WriteAllBytes((Join-Path $env:EXCHANGE_WORK 'out.iv'),$iv)
+          @'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); k=(p/'key.bin').read_bytes()
+          (p/'out.aes').write_text(hmac.new(k,b'templateengine-current-r1-output-encryption',hashlib.sha256).hexdigest())
+          (p/'out.mac').write_bytes(hmac.new(k,b'templateengine-current-r1-output-authentication',hashlib.sha256).digest())
+          (p/'out.ivhex').write_text((p/'out.iv').read_bytes().hex())
+          '@ | python -
+          openssl enc -aes-256-cbc -K (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'out.aes')) -iv (Get-Content -Raw (Join-Path $env:EXCHANGE_WORK 'out.ivhex')) -in (Join-Path $env:EXCHANGE_WORK 'results.zip') -out (Join-Path $out 'results.enc')
+          if($LASTEXITCODE){throw 'result encryption failed'}
+          @'
+          import base64,hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['EXCHANGE_WORK']); out=pathlib.Path(os.environ['RUNNER_TEMP'])/'ciphertext'
+          iv=(p/'out.iv').read_bytes(); ct=(out/'results.enc').read_bytes(); key=(p/'out.mac').read_bytes()
+          (out/'results.hmac').write_text(hmac.new(key,iv+ct,hashlib.sha256).hexdigest())
+          (out/'results.iv.b64').write_text(base64.b64encode(iv).decode())
+          '@ | python -
+          Get-ChildItem $out -File|Sort-Object Name|Get-FileHash -Algorithm SHA256|ForEach-Object{"$($_.Hash.ToLowerInvariant())  $($_.Path|Split-Path -Leaf)"}|Set-Content -Encoding ascii (Join-Path $out 'SHA256SUMS.txt')
+          Remove-Item $env:TE_RESULT_ROOT -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item $env:EXCHANGE_WORK -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Upload ciphertext evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: templateengine-current-r1-encrypted-results
+          path: ${{ runner.temp }}/ciphertext/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce current stock matrix
+        if: always()
+        run: if ($env:TE_PAYLOAD_RC -ne '0') { throw "matrix rc=$env:TE_PAYLOAD_RC" }

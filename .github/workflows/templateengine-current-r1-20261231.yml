@@ -1,10 +1,6 @@
 name: One-shot encrypted Template Engine current junction clean-room r1
-# dispatch trigger 2026-12-31b
-on:
-  push:
-    branches: [main]
-    paths: [.github/workflows/templateengine-current-r1-20261231.yml]
-  workflow_dispatch:
+# dispatch trigger 2026-12-31c
+on: [push, workflow_dispatch]
 permissions: { contents: write }
 concurrency: { group: templateengine-current-r1-20261231-a, cancel-in-progress: false }
 jobs:

@@ -1,0 +1,181 @@
+name: Encrypted Template Engine current diagnostic r2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/templateengine-current-diagnostic-r2-20261231.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: templateengine-current-diagnostic-r2
+  cancel-in-progress: false
+
+jobs:
+  diagnostic:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      EXCHANGE_ID: templateengine-current-diag-r2-20261231
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Publish ephemeral public key
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP $env:EXCHANGE_ID
+          New-Item -ItemType Directory -Force -Path $work, 'exchange' | Out-Null
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out (Join-Path $work 'private.pem')
+          if ($LASTEXITCODE) { throw 'RSA generation failed' }
+          openssl pkey -in (Join-Path $work 'private.pem') -pubout -out (Join-Path 'exchange' "$env:EXCHANGE_ID-public.pem")
+          if ($LASTEXITCODE) { throw 'public key generation failed' }
+          (Get-FileHash -Algorithm SHA256 (Join-Path 'exchange' "$env:EXCHANGE_ID-public.pem")).Hash.ToLowerInvariant() |
+            Set-Content -Encoding ascii (Join-Path 'exchange' "$env:EXCHANGE_ID-public.sha256")
+          git config user.name 'Ephemeral Template Engine exchange'
+          git config user.email '80965714+zerodaybugs@users.noreply.github.com'
+          git add "exchange/$env:EXCHANGE_ID-public.pem" "exchange/$env:EXCHANGE_ID-public.sha256"
+          git commit -m 'ci: publish Template Engine diagnostic r2 public key'
+          for ($i = 1; $i -le 8; $i++) {
+            git pull --rebase origin main
+            git push origin HEAD:main
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 8) { throw 'public-key push failed' }
+            Start-Sleep 2
+          }
+          "TE_WORK=$work" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Receive and verify encrypted payload
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $prefix = "exchange/$env:EXCHANGE_ID"
+          $found = $false
+          for ($i = 0; $i -lt 720; $i++) {
+            git fetch --quiet origin main
+            git cat-file -e "origin/main:$prefix-payload-url.txt" 2>$null
+            $hasUrl = $LASTEXITCODE -eq 0
+            git cat-file -e "origin/main:$prefix-payload-channel.sha256" 2>$null
+            $hasHash = $LASTEXITCODE -eq 0
+            if ($hasUrl -and $hasHash) { $found = $true; break }
+            Start-Sleep 5
+          }
+          if (-not $found) { throw 'payload descriptor timeout' }
+          $url = ((git show "origin/main:$prefix-payload-url.txt") -join '').Trim()
+          $expected = ((git show "origin/main:$prefix-payload-channel.sha256") -join '').Trim().ToLowerInvariant()
+          if ($url -notmatch '^https://tmpfiles\.org/dl/' -or $expected -notmatch '^[0-9a-f]{64}$') { throw 'invalid descriptor' }
+          $bundle = Join-Path $env:TE_WORK 'channel.zip'
+          Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $bundle -MaximumRedirection 5
+          if ((Get-FileHash -Algorithm SHA256 $bundle).Hash.ToLowerInvariant() -ne $expected) { throw 'channel hash mismatch' }
+          $channel = Join-Path $env:TE_WORK 'channel'
+          Expand-Archive $bundle $channel -Force
+          [IO.File]::WriteAllBytes((Join-Path $env:TE_WORK 'key.enc'), [Convert]::FromBase64String((Get-Content -Raw (Join-Path $channel 'payload-key.enc.b64')).Trim()))
+          openssl pkeyutl -decrypt -inkey (Join-Path $env:TE_WORK 'private.pem') -in (Join-Path $env:TE_WORK 'key.enc') -out (Join-Path $env:TE_WORK 'key.bin') -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256
+          if ($LASTEXITCODE) { throw 'RSA OAEP decrypt failed' }
+          [IO.File]::WriteAllBytes((Join-Path $env:TE_WORK 'iv.bin'), [Convert]::FromBase64String((Get-Content -Raw (Join-Path $channel 'payload.iv.b64')).Trim()))
+          @'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['TE_WORK']); c=p/'channel'
+          k=(p/'key.bin').read_bytes(); iv=(p/'iv.bin').read_bytes(); ct=(c/'payload.enc').read_bytes()
+          expected=(c/'payload.hmac').read_text().strip()
+          if len(k)!=64 or not hmac.compare_digest(expected,hmac.new(k[32:],iv+ct,hashlib.sha256).hexdigest()): raise SystemExit('payload HMAC failed')
+          (p/'aes.hex').write_text(k[:32].hex()); (p/'iv.hex').write_text(iv.hex())
+          '@ | python -
+          if ($LASTEXITCODE) { throw 'payload HMAC failed' }
+          openssl enc -d -aes-256-cbc -K (Get-Content -Raw (Join-Path $env:TE_WORK 'aes.hex')) -iv (Get-Content -Raw (Join-Path $env:TE_WORK 'iv.hex')) -in (Join-Path $channel 'payload.enc') -out (Join-Path $env:TE_WORK 'payload.zip')
+          if ($LASTEXITCODE) { throw 'payload decrypt failed' }
+          $payloadHash = (Get-FileHash -Algorithm SHA256 (Join-Path $env:TE_WORK 'payload.zip')).Hash.ToLowerInvariant()
+          if ($payloadHash -ne '08af21b6db65a5bacd1b14fc0eebb7810403dcd526b7335138cd313edee0fed7') { throw "unexpected payload $payloadHash" }
+          $payload = Join-Path $env:TE_WORK 'payload'
+          Expand-Archive (Join-Path $env:TE_WORK 'payload.zip') $payload -Force
+          "TE_PAYLOAD=$payload" | Out-File $env:GITHUB_ENV -Append
+          $results = Join-Path $env:RUNNER_TEMP 'templateengine-diagnostic-results'
+          New-Item -ItemType Directory -Force -Path $results | Out-Null
+          "TE_RESULTS=$results" | Out-File $env:GITHUB_ENV -Append
+          [ordered]@{ schema='zdb.templateengine.diagnostic-r2.payload/v1'; payloadSha256=$payloadHash; workflowCommit=$env:GITHUB_SHA; receivedUtc=[DateTimeOffset]::UtcNow } |
+            ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $results 'payload-receipt.json')
+
+      - name: Execute diagnostic matrix without losing partial evidence
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Continue'
+          dotnet --info *> (Join-Path $env:TE_RESULTS 'dotnet-info.txt')
+          dotnet --list-sdks *> (Join-Path $env:TE_RESULTS 'dotnet-list-sdks.txt')
+          dotnet --list-runtimes *> (Join-Path $env:TE_RESULTS 'dotnet-list-runtimes.txt')
+          Get-ComputerInfo -Property WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture,CsName |
+            ConvertTo-Json | Set-Content -Encoding utf8NoBOM (Join-Path $env:TE_RESULTS 'windows.json')
+          whoami /all *> (Join-Path $env:TE_RESULTS 'runner-whoami.txt')
+          $start = [DateTimeOffset]::UtcNow
+          & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $env:TE_PAYLOAD 'run-current.ps1') -SdkVersion '11.0.101' -RunOrdinal 2 -ResultRoot $env:TE_RESULTS *> (Join-Path $env:TE_RESULTS 'diagnostic-run.log')
+          $rc = $LASTEXITCODE
+          [ordered]@{
+            schema='zdb.templateengine.diagnostic-r2.execution/v1'
+            startedUtc=$start
+            finishedUtc=[DateTimeOffset]::UtcNow
+            exitCode=$rc
+            finalResults=@(Get-ChildItem $env:TE_RESULTS -Recurse -File -Filter 'FINAL_RESULT.json' | ForEach-Object { [IO.Path]::GetRelativePath($env:TE_RESULTS,$_.FullName).Replace('\','/') })
+            allFiles=@(Get-ChildItem $env:TE_RESULTS -Recurse -File | ForEach-Object { [IO.Path]::GetRelativePath($env:TE_RESULTS,$_.FullName).Replace('\','/') })
+            localUsers=@(Get-LocalUser | Where-Object Name -match '^zdb[va]')
+            localGroups=@(Get-LocalGroup | Where-Object Name -like 'zdbg*')
+          } | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8NoBOM (Join-Path $env:TE_RESULTS 'diagnostic-execution-receipt.json')
+          "TE_DIAG_RC=$rc" | Out-File $env:GITHUB_ENV -Append
+          exit 0
+
+      - name: Finalize and encrypt all partial evidence
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:TE_RESULTS) {
+            $env:TE_RESULTS = Join-Path $env:RUNNER_TEMP 'templateengine-diagnostic-results'
+            New-Item -ItemType Directory -Force -Path $env:TE_RESULTS | Out-Null
+            'receive-stage-failed' | Set-Content (Join-Path $env:TE_RESULTS 'PRE_EXECUTION_FAILURE.txt')
+          }
+          Get-LocalUser | Where-Object Name -match '^zdb[va][0-9a-f]{8}$' | ForEach-Object { Remove-LocalUser -Name $_.Name -ErrorAction SilentlyContinue }
+          Get-LocalGroup | Where-Object Name -match '^zdbg[0-9a-f]{8}$' | ForEach-Object { Remove-LocalGroup -Name $_.Name -ErrorAction SilentlyContinue }
+          [ordered]@{ remainingUsers=@(Get-LocalUser|Where-Object Name -match '^zdb[va]'); remainingGroups=@(Get-LocalGroup|Where-Object Name -like 'zdbg*'); finishedUtc=[DateTimeOffset]::UtcNow } |
+            ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM (Join-Path $env:TE_RESULTS 'cleanup-receipt.json')
+          Get-ChildItem $env:TE_RESULTS -Recurse -File | Where-Object Name -ne 'RESULTS_SHA256SUMS.txt' | Sort-Object FullName | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $([IO.Path]::GetRelativePath($env:TE_RESULTS,$_.Path).Replace('\','/'))"
+          } | Set-Content -Encoding ascii (Join-Path $env:TE_RESULTS 'RESULTS_SHA256SUMS.txt')
+          if (-not $env:TE_WORK -or -not (Test-Path (Join-Path $env:TE_WORK 'key.bin'))) { throw 'retained result key unavailable' }
+          Compress-Archive -Path (Join-Path $env:TE_RESULTS '*') -DestinationPath (Join-Path $env:TE_WORK 'results.zip') -Force
+          $iv=New-Object byte[] 16; [Security.Cryptography.RandomNumberGenerator]::Fill($iv); [IO.File]::WriteAllBytes((Join-Path $env:TE_WORK 'out.iv'),$iv)
+          @'
+          import hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['TE_WORK']); k=(p/'key.bin').read_bytes()
+          (p/'out.aes').write_text(hmac.new(k,b'templateengine-diagnostic-r2-output-encryption',hashlib.sha256).hexdigest())
+          (p/'out.mac').write_bytes(hmac.new(k,b'templateengine-diagnostic-r2-output-authentication',hashlib.sha256).digest())
+          (p/'out.ivhex').write_text((p/'out.iv').read_bytes().hex())
+          '@ | python -
+          $out=Join-Path $env:RUNNER_TEMP 'templateengine-diagnostic-ciphertext'; New-Item -ItemType Directory -Force -Path $out | Out-Null
+          openssl enc -aes-256-cbc -K (Get-Content -Raw (Join-Path $env:TE_WORK 'out.aes')) -iv (Get-Content -Raw (Join-Path $env:TE_WORK 'out.ivhex')) -in (Join-Path $env:TE_WORK 'results.zip') -out (Join-Path $out 'results.enc')
+          if ($LASTEXITCODE) { throw 'result encryption failed' }
+          @'
+          import base64,hashlib,hmac,os,pathlib
+          p=pathlib.Path(os.environ['TE_WORK']); out=pathlib.Path(os.environ['RUNNER_TEMP'])/'templateengine-diagnostic-ciphertext'
+          iv=(p/'out.iv').read_bytes(); ct=(out/'results.enc').read_bytes(); key=(p/'out.mac').read_bytes()
+          (out/'results.hmac').write_text(hmac.new(key,iv+ct,hashlib.sha256).hexdigest())
+          (out/'results.iv.b64').write_text(base64.b64encode(iv).decode())
+          '@ | python -
+          Get-ChildItem $out -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLowerInvariant())  $($_.Path|Split-Path -Leaf)" } |
+            Set-Content -Encoding ascii (Join-Path $out 'SHA256SUMS.txt')
+
+      - name: Upload encrypted diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: templateengine-current-diagnostic-r2-encrypted-results
+          path: ${{ runner.temp }}/templateengine-diagnostic-ciphertext/
+          if-no-files-found: error
+          retention-days: 1

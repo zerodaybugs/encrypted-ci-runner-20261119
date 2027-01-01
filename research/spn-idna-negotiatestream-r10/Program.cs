@@ -40,7 +40,7 @@ static class Program
             {
                 idHash=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(ss.RemoteIdentity.Name??string.Empty))).ToLowerInvariant();
                 Task<byte[]> nr=ReadFrameAsync(ss,timeout.Token);await WriteFrameAsync(cs,nonce,timeout.Token);byte[] got=await nr;if(!CryptographicOperations.FixedTimeEquals(nonce,got))throw new InvalidDataException("nonce mismatch");
-                mutation=1;Task<byte[]> sr=ReadFrameAsync(cs,timeout.Token);await WriteFrameAsync(ss,secret,timeout.Token);secretOk=CryptographicOperations.FixedTimeEquals(secretHash,SHA256.HashData(await sr));
+                mutation=1;Task<byte[]> sr=ReadFrameAsync(cs,timeout.Token);await WriteFrameAsync(ss,secret,timeout.Token);byte[] receivedSecret=await sr;byte[] receivedSecretHash=SHA256.HashData(receivedSecret);secretOk=CryptographicOperations.FixedTimeEquals(secretHash,receivedSecretHash);
             }
         }
         catch(Exception ex){if(cerr.Length==0)cerr=Flatten(ex);if(serr.Length==0)serr=Flatten(ex);}

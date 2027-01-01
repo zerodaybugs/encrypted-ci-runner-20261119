@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Security;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Authentication.ExtendedProtection;
 using System.Security.Principal;
 using System.Text.Json;
@@ -15,6 +16,7 @@ static class Native
     internal static extern bool LogonUser(string user,string domain,string password,int logonType,int provider,out SafeAccessTokenHandle token);
 }
 
+[SupportedOSPlatform("windows")]
 static class Program
 {
     static NegotiateAuthentication CreateClient(string mode,string clientSpn,NetworkCredential credential,SafeAccessTokenHandle interactiveToken)
@@ -118,7 +120,7 @@ static class Program
         interactiveToken?.Dispose();
         var result=new
         {
-            schema="zdb.spn-idna-windows-diagnostic/v8",
+            schema="zdb.spn-idna-windows-diagnostic/v9",
             capturedUtc=DateTimeOffset.UtcNow,
             runtime=Environment.Version.ToString(),
             os=RuntimeInformation.OSDescription,

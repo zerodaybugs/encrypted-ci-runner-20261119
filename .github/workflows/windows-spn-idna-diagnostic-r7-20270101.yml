@@ -1,0 +1,61 @@
+name: Windows SPN IDNA diagnostic r7
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-spn-idna-diagnostic-r7-20270101.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-spn-idna-diagnostic-r7-20270101
+  cancel-in-progress: false
+
+jobs:
+  diagnostic:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+      - name: Execute credential-mode diagnostics
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path results | Out-Null
+          $user='spnlabuser'
+          $random=New-Object byte[] 18
+          [Security.Cryptography.RandomNumberGenerator]::Fill($random)
+          $password='Zdb!'+[Convert]::ToHexString($random)+'aA1'
+          net user $user $password /add /y | Out-Null
+          if($LASTEXITCODE -ne 0){throw 'local user creation failed'}
+          try {
+            $env:SPN_LAB_USER=$user
+            $env:SPN_LAB_PASSWORD=$password
+            $env:SPN_LAB_DOMAIN=$env:COMPUTERNAME
+            dotnet --info | Set-Content results/dotnet-info.txt
+            Get-ComputerInfo | Select-Object WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture | ConvertTo-Json | Set-Content results/windows-info.json
+            foreach($item in @(@{tfm='net10.0';fx='10.0.16';label='net10'},@{tfm='net11.0';fx='11.0.1';label='net11'})) {
+              $out="build/$($item.label)"
+              dotnet build research/spn-idna-r7/SpnIdnaMatrix.csproj -c Release -o $out -p:LabTfm=$($item.tfm) -p:RestoreIgnoreFailedSources=true --disable-build-servers *> "results/build-$($item.label).log"
+              if($LASTEXITCODE -ne 0){throw "build failed: $($item.label)"}
+              dotnet exec --fx-version $item.fx "$out/SpnIdnaMatrix.dll" --output "results/diagnostic-$($item.label).json" *> "results/run-$($item.label).log"
+            }
+          }
+          finally {
+            Remove-Item Env:SPN_LAB_USER,Env:SPN_LAB_PASSWORD,Env:SPN_LAB_DOMAIN -ErrorAction SilentlyContinue
+            net user $user /delete 2>$null | Out-Null
+          }
+      - name: Upload sanitized diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-spn-idna-diagnostic-r7
+          path: results/
+          if-no-files-found: error
+          retention-days: 2

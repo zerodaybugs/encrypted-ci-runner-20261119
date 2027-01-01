@@ -1,0 +1,57 @@
+name: One-shot encrypted Windows SPN IDNA preflight r1
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ephemeral-windows-spn-idna-r1-20270101.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: spn-idna-ep-win-r1-20270101-a
+  cancel-in-progress: false
+
+jobs:
+  windows-cleanroom:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Run authenticated encrypted SPN IDNA preflight
+        id: exchange
+        shell: pwsh
+        run: |
+          & ./scripts/run-wcf-encrypted-exchange.ps1 `
+            -ExchangeId 'spn-idna-ep-win-r1-20270101-a' `
+            -PayloadAuthSha256 '9d5d3f241fc5f5813804bd05819f86f7ffbf00bedd29414203a6c07b77019bfb' `
+            -ResultEncLabel 'spn-idna-r1-enc' `
+            -ResultMacLabel 'spn-idna-r1-mac'
+          if ($LASTEXITCODE -ne 0) { throw "Exchange helper failed with exit code $LASTEXITCODE" }
+
+      - name: Upload encrypted evidence only
+        if: always() && steps.exchange.outputs.ciphertext_root != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: spn-idna-r1-encrypted-results
+          path: ${{ steps.exchange.outputs.ciphertext_root }}/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Enforce matrix result
+        if: always()
+        shell: pwsh
+        run: |
+          if ('${{ steps.exchange.outputs.payload_rc }}' -ne '0') {
+            throw "Matrix failed with exit code ${{ steps.exchange.outputs.payload_rc }}"
+          }

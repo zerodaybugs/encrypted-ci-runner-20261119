@@ -60,7 +60,7 @@ static class Program
                 Credential = CredentialCache.DefaultNetworkCredentials,
                 Policy = new ExtendedProtectionPolicy(
                     PolicyEnforcement.WhenSupported,
-                    ProtectionScenario.TrustedProxy,
+                    ProtectionScenario.TransportSelected,
                     names),
                 RequiredProtectionLevel = ProtectionLevel.None,
                 RequiredImpersonationLevel = TokenImpersonationLevel.Identification,
@@ -177,13 +177,15 @@ static class Program
         Row[] collisions = rows.Where(x => x.Name.Contains("collision", StringComparison.Ordinal)).ToArray();
         var result = new
         {
-            schema = "zdb.spn-idna-windows-preflight/v4",
+            schema = "zdb.spn-idna-windows-preflight/v5",
             capturedUtc = DateTimeOffset.UtcNow,
             os = RuntimeInformation.OSDescription,
             framework = RuntimeInformation.FrameworkDescription,
             runtime = Environment.Version.ToString(),
             systemNetSecurityAssemblySha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(assemblyPath))).ToLowerInvariant(),
             extendedProtectionSupported = ExtendedProtectionPolicy.OSSupportsExtendedProtection,
+            policyEnforcement = "WhenSupported",
+            protectionScenario = "TransportSelected",
             rows,
             collisionPolicySuccess = collisions.All(x => x.PolicySuccess && x.ProtectedMutation == 1),
             negativeControlsFailClosed = rows.Where(x => !x.ExpectedPolicySuccess).All(x => !x.PolicySuccess && x.ProtectedMutation == 0),

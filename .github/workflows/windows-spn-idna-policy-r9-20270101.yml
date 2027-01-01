@@ -1,0 +1,107 @@
+name: Windows SPN IDNA Extended Protection policy r9
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-spn-idna-policy-r9-20270101.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-spn-idna-policy-r9-20270101
+  cancel-in-progress: false
+
+jobs:
+  policy-matrix:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Execute current-release Extended Protection matrix
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path results | Out-Null
+          $user = 'spnlabuser'
+          $random = New-Object byte[] 18
+          [Security.Cryptography.RandomNumberGenerator]::Fill($random)
+          $password = 'Zdb!' + [Convert]::ToHexString($random) + 'aA1'
+          $lsaPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0'
+          $serverPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'
+          net user $user $password /add /y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'local user creation failed' }
+          try {
+            New-ItemProperty -Path $lsaPath -Name BackConnectionHostNames -PropertyType MultiString -Value @('xn--mxa0b.test','xn--mxa8a.test') -Force | Out-Null
+            New-ItemProperty -Path $serverPath -Name DisableStrictNameChecking -PropertyType DWord -Value 1 -Force | Out-Null
+            [ordered]@{
+              BackConnectionHostNames = @((Get-ItemProperty -Path $lsaPath -Name BackConnectionHostNames).BackConnectionHostNames)
+              DisableStrictNameChecking = (Get-ItemProperty -Path $serverPath -Name DisableStrictNameChecking).DisableStrictNameChecking
+            } | ConvertTo-Json | Set-Content results/alias-configuration.json
+
+            $env:SPN_LAB_USER = $user
+            $env:SPN_LAB_PASSWORD = $password
+            $env:SPN_LAB_DOMAIN = $env:COMPUTERNAME
+            dotnet --info | Set-Content results/dotnet-info.txt
+            dotnet --list-sdks | Set-Content results/dotnet-list-sdks.txt
+            dotnet --list-runtimes | Set-Content results/dotnet-list-runtimes.txt
+            Get-ComputerInfo | Select-Object WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture | ConvertTo-Json | Set-Content results/windows-info.json
+
+            $matrix = @()
+            foreach ($item in @(
+              @{ tfm='net10.0'; fx='10.0.16'; label='net10' },
+              @{ tfm='net11.0'; fx='11.0.1'; label='net11' }
+            )) {
+              $out = "build/$($item.label)"
+              dotnet build research/spn-idna-policy-r9/SpnIdnaPolicyMatrix.csproj -c Release -o $out -p:LabTfm=$($item.tfm) -p:RestoreIgnoreFailedSources=true --disable-build-servers *> "results/build-$($item.label).log"
+              if ($LASTEXITCODE -ne 0) { throw "build failed: $($item.label)" }
+              dotnet exec --fx-version $item.fx "$out/SpnIdnaPolicyMatrix.dll" --output "results/policy-$($item.label).json" *> "results/run-$($item.label).log"
+              $rc = $LASTEXITCODE
+              if (-not (Test-Path "results/policy-$($item.label).json")) { throw "missing policy receipt: $($item.label)" }
+              $d = Get-Content "results/policy-$($item.label).json" -Raw | ConvertFrom-Json
+              $matrix += [pscustomobject]@{
+                label = $item.label
+                exitCode = $rc
+                pass = [bool]$d.pass
+                collisionPolicyAccepted = [bool]$d.collisionPolicyAccepted
+                negativeControlsFailClosed = [bool]$d.negativeControlsFailClosed
+                extendedProtectionSupported = [bool]$d.extendedProtectionSupported
+                assemblySha256 = [string]$d.systemNetSecurityAssemblySha256
+              }
+            }
+
+            $summary = [ordered]@{
+              schema = 'zdb.spn-idna-extended-protection-summary/v1'
+              capturedUtc = [DateTimeOffset]::UtcNow.ToString('O')
+              matrix = $matrix
+              pass =
+                (@($matrix | Where-Object { -not $_.pass }).Count -eq 0) -and
+                (@($matrix | Where-Object { -not $_.collisionPolicyAccepted }).Count -eq 0) -and
+                (@($matrix | Where-Object { -not $_.negativeControlsFailClosed }).Count -eq 0) -and
+                (@($matrix | Where-Object { -not $_.extendedProtectionSupported }).Count -eq 0)
+            }
+            $summary | ConvertTo-Json -Depth 10 | Set-Content results/SUMMARY.json
+            if (-not $summary.pass) { throw 'Extended Protection policy matrix failed' }
+          }
+          finally {
+            Remove-Item Env:SPN_LAB_USER,Env:SPN_LAB_PASSWORD,Env:SPN_LAB_DOMAIN -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $lsaPath -Name BackConnectionHostNames -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $serverPath -Name DisableStrictNameChecking -ErrorAction SilentlyContinue
+            net user $user /delete | Out-Null
+          }
+
+      - name: Upload sanitized policy receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-spn-idna-policy-r9
+          path: results/
+          if-no-files-found: error
+          retention-days: 2

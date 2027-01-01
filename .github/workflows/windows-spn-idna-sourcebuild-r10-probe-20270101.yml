@@ -1,0 +1,60 @@
+name: Windows SPN IDNA source-build probe r10
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-spn-idna-sourcebuild-r10-probe-20270101.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-spn-idna-sourcebuild-r10-probe-20270101
+  cancel-in-progress: false
+
+jobs:
+  source-build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Probe exact-tag System.Net.Security builds
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force -Path results,src | Out-Null
+          $ErrorActionPreference='Continue'
+          $rows=@()
+          foreach($item in @(
+            @{tag='v10.0.16';tfm='net10.0-windows';label='net10'},
+            @{tag='v11.0.1';tfm='net11.0-windows';label='net11'}
+          )) {
+            $repo="src/runtime-$($item.label)"
+            git clone --depth 1 --branch $item.tag https://github.com/dotnet/runtime.git $repo *> "results/clone-$($item.label).log"
+            $cloneRc=$LASTEXITCODE
+            if($cloneRc-ne0){$rows+=[pscustomobject]@{label=$item.label;clone=$cloneRc;build=-1;assembly=$null};continue}
+            $project=Join-Path $repo 'src/libraries/System.Net.Security/src/System.Net.Security.csproj'
+            dotnet build $project -c Release -f $item.tfm -p:TargetArchitecture=x64 -p:RestoreIgnoreFailedSources=true --disable-build-servers *> "results/build-$($item.label)-direct.log"
+            $buildRc=$LASTEXITCODE
+            $assembly=Get-ChildItem $repo -Recurse -Filter System.Net.Security.dll -ErrorAction SilentlyContinue | Where-Object{$_.FullName -match 'bin\\Release' -and $_.FullName -notmatch 'ref'} | Select-Object -First 1
+            if($assembly){Copy-Item $assembly.FullName "results/System.Net.Security.$($item.label).dll"; (Get-FileHash $assembly.FullName -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content "results/System.Net.Security.$($item.label).sha256"}
+            $rows+=[pscustomobject]@{label=$item.label;clone=$cloneRc;build=$buildRc;assembly=if($assembly){$assembly.FullName}else{$null}}
+          }
+          $rows|ConvertTo-Json -Depth 5|Set-Content results/SUMMARY.json
+
+      - name: Upload source-build receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-spn-idna-sourcebuild-r10-probe
+          path: results/
+          if-no-files-found: error
+          retention-days: 2

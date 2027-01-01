@@ -1,0 +1,122 @@
+name: Windows SPN IDNA local-principal preflight r7
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-spn-idna-local-principal-r7-20270101.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-spn-idna-local-principal-r7-20270101
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Execute as isolated local Windows principal
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:\Users\Public\zdb-spn-idna-r7'
+          $results = Join-Path $root 'results'
+          Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $root,$results | Out-Null
+
+          $user = 'spnlabuser'
+          $random = New-Object byte[] 18
+          [Security.Cryptography.RandomNumberGenerator]::Fill($random)
+          $password = 'Zdb!' + [Convert]::ToHexString($random) + 'aA1'
+          $account = "$env:COMPUTERNAME\$user"
+
+          net user $user /delete 2>$null | Out-Null
+          net user $user $password /add /y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'local user creation failed' }
+
+          try {
+            dotnet --info | Set-Content (Join-Path $results 'dotnet-info.txt')
+            dotnet --list-sdks | Set-Content (Join-Path $results 'dotnet-list-sdks.txt')
+            dotnet --list-runtimes | Set-Content (Join-Path $results 'dotnet-list-runtimes.txt')
+            Get-ComputerInfo | Select-Object WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture | ConvertTo-Json | Set-Content (Join-Path $results 'windows-info.json')
+
+            $matrix = @()
+            foreach ($item in @(
+              @{ tfm='net10.0'; fx='10.0.16'; label='net10' },
+              @{ tfm='net11.0'; fx='11.0.1'; label='net11' }
+            )) {
+              $build = Join-Path $root ("build-" + $item.label)
+              dotnet build research/spn-idna-r6/SpnIdnaMatrix.csproj -c Release -o $build -p:LabTfm=$($item.tfm) -p:RestoreIgnoreFailedSources=true --disable-build-servers *> (Join-Path $results ("build-" + $item.label + '.log'))
+              if ($LASTEXITCODE -ne 0) { throw "build failed: $($item.label)" }
+            }
+
+            icacls $root /grant "${account}:(OI)(CI)F" /T /C | Out-Null
+            $secure = ConvertTo-SecureString $password -AsPlainText -Force
+            $credential = New-Object System.Management.Automation.PSCredential($account, $secure)
+            $dotnet = 'C:\Program Files\dotnet\dotnet.exe'
+
+            foreach ($item in @(
+              @{ fx='10.0.16'; label='net10' },
+              @{ fx='11.0.1'; label='net11' }
+            )) {
+              $dll = Join-Path $root ("build-" + $item.label + '\SpnIdnaMatrix.dll')
+              $json = Join-Path $results ("matrix-" + $item.label + '.json')
+              $stdout = Join-Path $results ("run-" + $item.label + '.stdout.log')
+              $stderr = Join-Path $results ("run-" + $item.label + '.stderr.log')
+              $args = "exec --fx-version $($item.fx) `"$dll`" --output `"$json`""
+              $p = Start-Process -FilePath $dotnet -ArgumentList $args -Credential $credential -LoadUserProfile -WorkingDirectory $root -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+              if (-not (Test-Path $json)) { throw "missing result: $($item.label), exit=$($p.ExitCode)" }
+              $d = Get-Content $json -Raw | ConvertFrom-Json
+              $matrix += [pscustomobject]@{
+                label = $item.label
+                exitCode = $p.ExitCode
+                pass = [bool]$d.pass
+                collisionPolicySuccess = [bool]$d.collisionPolicySuccess
+                negativeControlsFailClosed = [bool]$d.negativeControlsFailClosed
+                extendedProtectionSupported = [bool]$d.extendedProtectionSupported
+                assemblySha256 = [string]$d.assemblySha256
+              }
+            }
+
+            $summary = [ordered]@{
+              schema = 'zdb.spn-idna-windows-local-principal/v7'
+              capturedUtc = [DateTimeOffset]::UtcNow.ToString('O')
+              executionPrincipalSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($account))).ToLowerInvariant()
+              matrix = $matrix
+              pass = (@($matrix | Where-Object { -not $_.pass }).Count -eq 0) -and (@($matrix | Where-Object { -not $_.collisionPolicySuccess }).Count -eq 0) -and (@($matrix | Where-Object { -not $_.negativeControlsFailClosed }).Count -eq 0) -and (@($matrix | Where-Object { -not $_.extendedProtectionSupported }).Count -eq 0)
+            }
+            $summary | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $results 'SUMMARY.json')
+            if (-not $summary.pass) { throw 'local-principal matrix failed' }
+          }
+          finally {
+            net user $user /delete 2>$null | Out-Null
+          }
+
+      - name: Copy sanitized receipts
+        if: always()
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path results | Out-Null
+          if (Test-Path 'C:\Users\Public\zdb-spn-idna-r7\results') {
+            Copy-Item 'C:\Users\Public\zdb-spn-idna-r7\results\*' results -Recurse -Force
+          }
+
+      - name: Upload sanitized receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-spn-idna-local-principal-r7
+          path: results/
+          if-no-files-found: error
+          retention-days: 2

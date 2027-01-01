@@ -1,0 +1,123 @@
+name: Windows SPN IDNA public preflight r2
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-spn-idna-public-preflight-r2-20270101.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-spn-idna-public-preflight-r2-20270101
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Create bounded local probe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path probe,results | Out-Null
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>$(LabTfm)</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+              <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+            </PropertyGroup>
+          </Project>
+          '@ | Set-Content probe/SpnIdnaMatrix.csproj
+          @'
+          using System.Net;
+          using System.Net.Security;
+          using System.Runtime.InteropServices;
+          using System.Security.Authentication.ExtendedProtection;
+          using System.Security.Cryptography;
+          using System.Security.Principal;
+          using System.Text.Json;
+
+          record Row(string Name,string Allowed,string Client,string AllowedA,string ClientA,bool Contains,bool ClientOk,bool ServerOk,string? Target,string? IdentityHash,string? ClientStatus,string? ServerStatus,string? Error,bool Expected,bool Pass);
+
+          static class Program
+          {
+           static Row Run(string name,string allowed,string clientSpn,bool expected)
+           {
+            static string A(string spn)=>new Uri("http://"+spn[(spn.IndexOf('/')+1)..]).IdnHost;
+            var names=new ServiceNameCollection(new[]{allowed});
+            try
+            {
+             using var client=new NegotiateAuthentication(new NegotiateAuthenticationClientOptions{Package="NTLM",Credential=CredentialCache.DefaultNetworkCredentials,TargetName=clientSpn,RequiredProtectionLevel=ProtectionLevel.Sign,RequireMutualAuthentication=false,AllowedImpersonationLevel=TokenImpersonationLevel.Impersonation});
+             using var server=new NegotiateAuthentication(new NegotiateAuthenticationServerOptions{Package="NTLM",Credential=CredentialCache.DefaultNetworkCredentials,Policy=new ExtendedProtectionPolicy(PolicyEnforcement.Always,ProtectionScenario.TrustedProxy,names),RequiredProtectionLevel=ProtectionLevel.Sign,RequiredImpersonationLevel=TokenImpersonationLevel.Identification});
+             byte[] input=[]; string? cs=null,ss=null;
+             for(int i=0;i<8;i++)
+             {
+              var c=client.GetOutgoingBlob(input,out var cst); cs=cst.ToString(); if(c is null) break;
+              var s=server.GetOutgoingBlob(c,out var sst); ss=sst.ToString();
+              if(client.IsAuthenticated&&server.IsAuthenticated) break;
+              if(s is null) break; input=s;
+             }
+             bool ok=client.IsAuthenticated&&server.IsAuthenticated;
+             string? identityHash=null;
+             if(server.IsAuthenticated)
+             {
+              var remoteName=server.RemoteIdentity.Name??string.Empty;
+              identityHash=Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(remoteName))).ToLowerInvariant();
+             }
+             return new(name,allowed,clientSpn,A(allowed),A(clientSpn),names.Contains(clientSpn),client.IsAuthenticated,server.IsAuthenticated,server.IsAuthenticated?server.TargetName:null,identityHash,cs,ss,null,expected,ok==expected);
+            }
+            catch(Exception ex){return new(name,allowed,clientSpn,A(allowed),A(clientSpn),names.Contains(clientSpn),false,false,null,null,null,null,ex.GetType().FullName+": "+ex.Message,expected,!expected);}
+           }
+           static int Main(string[] args)
+           {
+            const string A="HTTP/xn--mxa0b.test",B="HTTP/xn--mxa8a.test";
+            Row[] rows=[Run("same",A,A,true),Run("equivalent",A,"HTTP/ασ.test",true),Run("distinct_alabel",A,B,true),Run("distinct_unicode","HTTP/ασ.test","HTTP/ας.test",true),Run("reverse",B,A,true),Run("unrelated",A,"HTTP/unrelated.test",false),Run("prefix",A,"HOST/xn--mxa0b.test",false)];
+            string asm=typeof(NegotiateAuthentication).Assembly.Location;
+            var result=new{schema="zdb.spn-idna-windows-preflight/v2",capturedUtc=DateTimeOffset.UtcNow,os=RuntimeInformation.OSDescription,framework=RuntimeInformation.FrameworkDescription,runtime=Environment.Version.ToString(),assemblySha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(asm))).ToLowerInvariant(),extendedProtectionSupported=ExtendedProtectionPolicy.OSSupportsExtendedProtection,rows,pass=rows.All(x=>x.Pass),collisionAuthenticated=rows.Where(x=>x.Name is "distinct_alabel" or "distinct_unicode" or "reverse").All(x=>x.ServerOk)};
+            string output=args.Length==2&&args[0]=="--output"?args[1]:"result.json"; File.WriteAllText(output,JsonSerializer.Serialize(result,new JsonSerializerOptions{WriteIndented=true})); Console.WriteLine(JsonSerializer.Serialize(result,new JsonSerializerOptions{WriteIndented=true})); return result.pass?0:7;
+           }
+          }
+          '@ | Set-Content probe/Program.cs
+
+      - name: Execute current-release matrix
+        shell: pwsh
+        run: |
+          dotnet --info | Set-Content results/dotnet-info.txt
+          dotnet --list-sdks | Set-Content results/dotnet-list-sdks.txt
+          dotnet --list-runtimes | Set-Content results/dotnet-list-runtimes.txt
+          Get-ComputerInfo | Select-Object WindowsProductName,WindowsVersion,OsBuildNumber,OsArchitecture | ConvertTo-Json | Set-Content results/windows-info.json
+          $rows=@()
+          foreach($item in @(@{tfm='net10.0';fx='10.0.16';label='net10'},@{tfm='net11.0';fx='11.0.1';label='net11'})) {
+            $out="build/$($item.label)"
+            dotnet build probe/SpnIdnaMatrix.csproj -c Release -o $out -p:LabTfm=$($item.tfm) -p:RestoreIgnoreFailedSources=true --disable-build-servers *> "results/build-$($item.label).log"
+            if($LASTEXITCODE -ne 0){throw "build failed: $($item.label)"}
+            dotnet exec --fx-version $item.fx "$out/SpnIdnaMatrix.dll" --output "results/matrix-$($item.label).json" *> "results/run-$($item.label).log"
+            $rc=$LASTEXITCODE
+            $d=Get-Content "results/matrix-$($item.label).json" -Raw | ConvertFrom-Json
+            $rows += [pscustomobject]@{label=$item.label;exitCode=$rc;pass=[bool]$d.pass;collisionAuthenticated=[bool]$d.collisionAuthenticated;supported=[bool]$d.extendedProtectionSupported;assemblySha256=[string]$d.assemblySha256}
+          }
+          $summary=[ordered]@{schema='zdb.spn-idna-windows-summary/v2';capturedUtc=[DateTimeOffset]::UtcNow.ToString('O');matrix=$rows;pass=(@($rows|Where-Object{-not$_.pass}).Count-eq0)-and(@($rows|Where-Object{-not$_.collisionAuthenticated}).Count-eq0)-and(@($rows|Where-Object{-not$_.supported}).Count-eq0)}
+          $summary|ConvertTo-Json -Depth 10|Set-Content results/SUMMARY.json
+          if(-not$summary.pass){throw 'preflight matrix failed'}
+
+      - name: Upload sanitized receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-spn-idna-public-preflight-r2
+          path: results/
+          if-no-files-found: error
+          retention-days: 2

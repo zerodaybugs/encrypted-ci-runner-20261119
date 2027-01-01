@@ -1,0 +1,83 @@
+name: Windows SPN IDNA alias auth diagnostic r8
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/windows-spn-idna-authdiag-r8-alias-20270101.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-spn-idna-authdiag-r8-alias-20270101
+  cancel-in-progress: false
+
+jobs:
+  diagnostic:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: |
+            10.0.405
+            11.0.101
+
+      - name: Execute supported alias SSPI diagnostic
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path results | Out-Null
+          $user = 'spnlabuser'
+          $random = New-Object byte[] 18
+          [Security.Cryptography.RandomNumberGenerator]::Fill($random)
+          $password = 'Zdb!' + [Convert]::ToHexString($random) + 'aA1'
+          $lsaPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0'
+          $serverPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'
+          net user $user $password /add /y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'local user creation failed' }
+          try {
+            New-ItemProperty -Path $lsaPath -Name BackConnectionHostNames -PropertyType MultiString -Value @('xn--mxa0b.test','xn--mxa8a.test') -Force | Out-Null
+            New-ItemProperty -Path $serverPath -Name DisableStrictNameChecking -PropertyType DWord -Value 1 -Force | Out-Null
+            [ordered]@{
+              BackConnectionHostNames = @((Get-ItemProperty -Path $lsaPath -Name BackConnectionHostNames).BackConnectionHostNames)
+              DisableStrictNameChecking = (Get-ItemProperty -Path $serverPath -Name DisableStrictNameChecking).DisableStrictNameChecking
+            } | ConvertTo-Json | Set-Content results/alias-configuration.json
+
+            $env:SPN_LAB_USER = $user
+            $env:SPN_LAB_PASSWORD = $password
+            $env:SPN_LAB_DOMAIN = $env:COMPUTERNAME
+            $matrix = @()
+            foreach ($item in @(
+              @{ tfm='net10.0'; fx='10.0.16'; label='net10' },
+              @{ tfm='net11.0'; fx='11.0.1'; label='net11' }
+            )) {
+              $out = "build/$($item.label)"
+              dotnet build research/spn-idna-authdiag-r7/AuthDiag.csproj -c Release -o $out -p:LabTfm=$($item.tfm) -p:RestoreIgnoreFailedSources=true --disable-build-servers *> "results/build-$($item.label).log"
+              if ($LASTEXITCODE -ne 0) { throw "build failed: $($item.label)" }
+              dotnet exec --fx-version $item.fx "$out/AuthDiag.dll" --output "results/authdiag-$($item.label).json" *> "results/run-$($item.label).log"
+              $rc = $LASTEXITCODE
+              $d = Get-Content "results/authdiag-$($item.label).json" -Raw | ConvertFrom-Json
+              $httpSuccess = @($d.successfulTopologies | Where-Object { $_.TargetName -eq 'HTTP/xn--mxa0b.test' }).Count
+              $matrix += [pscustomobject]@{label=$item.label;exitCode=$rc;successCount=[int]$d.successCount;httpAliasSuccess=$httpSuccess;pass=($httpSuccess -gt 0)}
+            }
+            $summary = [ordered]@{schema='zdb.spn-idna-alias-authdiag/v1';capturedUtc=[DateTimeOffset]::UtcNow.ToString('O');matrix=$matrix;pass=@($matrix | Where-Object { -not $_.pass }).Count -eq 0}
+            $summary | ConvertTo-Json -Depth 8 | Set-Content results/SUMMARY.json
+            if (-not $summary.pass) { throw 'supported alias configuration did not produce a valid HTTP SPN topology' }
+          }
+          finally {
+            Remove-Item Env:SPN_LAB_USER,Env:SPN_LAB_PASSWORD,Env:SPN_LAB_DOMAIN -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $lsaPath -Name BackConnectionHostNames -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $serverPath -Name DisableStrictNameChecking -ErrorAction SilentlyContinue
+            net user $user /delete | Out-Null
+          }
+
+      - name: Upload sanitized diagnostic receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-spn-idna-authdiag-r8-alias
+          path: results/
+          if-no-files-found: error
+          retention-days: 2
